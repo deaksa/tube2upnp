@@ -523,7 +523,8 @@ function accountPanel(y) {
     h('li', {}, 'In a private browser window, sign in with the YouTube account you use only for this.'),
     h('li', {}, 'Export the youtube.com cookies in cookies.txt (Netscape) format, then close the window without signing out.'),
     y.cookieFile ? h('li', {}, 'Copy the file over ', h('code', {}, y.cookieFile), '. No restart needed: the next lookup loads it.')
-      : h('li', {}, 'Put it in the data volume (e.g. /data/cookies.txt, readable only by the service) and set YTDLP_EXTRA_ARGS="--cookies /data/cookies.txt".'));
+      : h('li', {}, 'Put it in the data volume (e.g. /data/cookies.txt, readable only by the service), set ',
+        h('code', {}, 'YTDLP_EXTRA_ARGS="--cookies /data/cookies.txt"'), ' and restart.'));
   return h('div', { class: 'panel', id: 'youtube-account' }, h('h3', {}, 'YouTube account'),
     dl([
       ['Status', h('span', { class: 'ledtxt ' + st[0] }, h('b', {}, st[1]), y.since && y.cookies !== 'ok' && y.alert !== 'botcheck' ? ' since ' + fmtWhen(y.since) : y.alert === 'botcheck' ? ' since ' + fmtWhen(y.alertSince) : '')],
@@ -535,8 +536,9 @@ function accountPanel(y) {
         : f ? y.cookieFile + ' · ' + f.count + ' cookies' + (f.signedIn ? '' : ' · no YouTube sign-in')
           + (f.expires ? ' · sign-in cookies ' + (f.expired ? 'expired ' : 'until ') + new Date(f.expires).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : '') : '–'] : null,
     ]),
-    y.cookies === 'ok' && y.alert !== 'botcheck' ? null : h('p', { class: 'hint' },
-      'YouTube invalidates ("rotates") exported cookies when the same login is used in a browser again.'),
+    y.cookies === 'ok' && y.alert !== 'botcheck' ? null : h('p', { class: 'hint' }, y.cookies === 'none'
+      ? 'Optional. Cookies from a YouTube account unlock sign-in-only tracks, and with Premium the 256 kbps audio. Use an account kept for this only.'
+      : 'YouTube invalidates ("rotates") exported cookies when the same login is used in a browser again.'),
     y.cookies === 'ok' && y.alert !== 'botcheck' ? null : steps);
 }
 
