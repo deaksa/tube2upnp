@@ -279,12 +279,37 @@
     opacity: 0; pointer-events: none; transition: opacity .2s; max-width: 90vw;
   }
   #toast.show { opacity: 1; }
+
+  /* YouTube account problem: a banner; once hidden, a chip by the version until it changes. */
+  .alert { margin: .75rem clamp(1rem, 4vw, 2.5rem) 0; padding: .75rem 1rem; border-radius: .75rem;
+    border: 1px solid var(--led-warn); background: color-mix(in srgb, var(--led-warn) 14%, var(--plate));
+    display: grid; grid-template-columns: auto 1fr auto; gap: .75rem; align-items: start; }
+  .alert[hidden], .chip[hidden] { display: none; }
+  .alert.err { border-color: var(--led-err); background: color-mix(in srgb, var(--led-err) 14%, var(--plate)); }
+  .alert .ic { font-size: 1.2rem; line-height: 1.4; }
+  .alert b { display: block; }
+  .alert p { margin: .15rem 0 .3rem; font-size: .85rem; color: var(--muted); }
+  .alert a { color: inherit; font-size: .85rem; }
+  .alert .x { background: none; border: 0; color: var(--muted); font-size: 1.3rem; line-height: 1; cursor: pointer; padding: .1rem .3rem; }
+  .chip { margin-left: .6rem; font-size: .75rem; font-weight: 500; padding: .15rem .55rem; border-radius: 999px;
+    vertical-align: middle; border: 1px solid var(--led-warn); color: var(--led-warn); letter-spacing: 0;
+    white-space: nowrap; text-decoration: none; }
+  .chip.err { border-color: var(--led-err); color: var(--led-err); }
+  .chip::before { content: ""; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%;
+    background: currentColor; margin-right: .35rem; }
+  .ledtxt::before { content: ""; display: inline-block; width: .55rem; height: .55rem; border-radius: 50%;
+    margin-right: .4rem; background: var(--muted); }
+  .ledtxt.ok::before { background: var(--led-on); }
+  .ledtxt.warn::before { background: var(--led-warn); }
+  .ledtxt.err::before { background: var(--led-err); }
+  .panel ol { padding-left: 1.2rem; margin: .5rem 0 0; font-size: .9rem; }
+  .panel .hint { margin-top: .6rem; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
 <header>
-  <h1 class="brand">Tube2U<span class="pnp">[PnP]</span><small id="appver"></small></h1>
+  <h1 class="brand">Tube2U<span class="pnp">[PnP]</span><small id="appver"></small><a id="alertchip" class="chip" href="#stats" hidden></a></h1>
   <nav role="tablist" aria-label="Views">
     <button role="tab" aria-selected="true" data-view="speakers">Speakers</button>
     <button role="tab" aria-selected="false" data-view="logs">Logs</button>
@@ -293,6 +318,7 @@
     <button role="tab" aria-selected="false" data-view="settings">Settings</button>
   </nav>
 </header>
+<div id="alert" class="alert" role="status" hidden></div>
 
 <main>
   <section id="speakers" aria-live="polite"></section>
@@ -446,11 +472,80 @@ function dragCard(e, id) {
   handle.addEventListener('pointercancel', end);
 }
 
+// The YouTube account behind the cookies (or YouTube's bot check), from /api/status: a banner
+// while there's a problem; hidden with ×, a chip by the version until the problem changes.
+let alertShown = null;
+let scrollToAccount = false;
+function showAccountAlert(y) {
+  const box = document.getElementById('alert');
+  const chip = document.getElementById('alertchip');
+  const texts = {
+    expired: ['YouTube cookies expired', 'Premium quality (256 kbps) and sign-in-only tracks are unavailable until you export new cookies.', 'Cookies expired'],
+    botcheck: ['YouTube asks to sign in ("confirm you’re not a bot")',
+      'Lookups are failing. ' + (y?.cookies === 'none' ? 'Cookies from a YouTube account usually fix it.' : 'Fresh cookies usually fix it.'), 'Sign-in needed'],
+  };
+  const text = texts[y?.alert];
+  const key = text ? y.alert + ':' + y.alertSince : null;
+  let hidden = null;
+  try { hidden = localStorage.getItem('tube2upnp.alertHidden'); } catch { /* private mode: show it */ }
+  const banner = Boolean(text) && key !== hidden;
+  const state = key + ':' + banner;
+  if (state === alertShown) return; // unchanged: don't rebuild it under the reader's finger
+  alertShown = state;
+  box.hidden = !banner;
+  chip.hidden = !text || banner;
+  if (!text) return;
+  const cls = y.alert === 'botcheck' ? ' err' : '';
+  chip.className = 'chip' + cls;
+  chip.textContent = text[2];
+  chip.onclick = () => { scrollToAccount = true; };
+  box.className = 'alert' + cls;
+  box.replaceChildren(
+    h('span', { class: 'ic', 'aria-hidden': 'true' }, '⚠'),
+    h('div', {}, h('b', {}, text[0]), h('p', {}, text[1]),
+      h('a', { href: '#stats', onclick: () => { scrollToAccount = true; } }, 'Details and how to fix')),
+    h('button', { class: 'x', 'aria-label': 'Hide (a reminder stays next to the version)', onclick: () => {
+      try { localStorage.setItem('tube2upnp.alertHidden', key); } catch { /* shown again on reload */ }
+      showAccountAlert(y);
+    } }, '×'));
+}
+
+const fmtWhen = (at) => (at ? new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : '–');
+
+/** The "YouTube account" panel on Stats for nerds. */
+function accountPanel(y) {
+  if (!y) return null;
+  const st = y.alert === 'botcheck' ? ['err', 'YouTube asks to sign in (bot check)']
+    : { none: ['', 'No cookies set up'], unknown: ['', 'Not known yet (no lookup since start)'], ok: ['ok', 'Signed in'],
+      expired: ['warn', 'Cookies expired'] }[y.cookies];
+  const f = y.file;
+  const steps = h('ol', {},
+    h('li', {}, 'In a private browser window, sign in with the YouTube account you use only for this.'),
+    h('li', {}, 'Export the youtube.com cookies in cookies.txt (Netscape) format, then close the window without signing out.'),
+    y.cookieFile ? h('li', {}, 'Copy the file over ', h('code', {}, y.cookieFile), '. No restart needed: the next lookup loads it.')
+      : h('li', {}, 'Put it in the data volume (e.g. /data/cookies.txt, readable only by the service) and set YTDLP_EXTRA_ARGS="--cookies /data/cookies.txt".'));
+  return h('div', { class: 'panel', id: 'youtube-account' }, h('h3', {}, 'YouTube account'),
+    dl([
+      ['Status', h('span', { class: 'ledtxt ' + st[0] }, h('b', {}, st[1]), y.since && y.cookies !== 'ok' && y.alert !== 'botcheck' ? ' since ' + fmtWhen(y.since) : y.alert === 'botcheck' ? ' since ' + fmtWhen(y.alertSince) : '')],
+      y.reason && y.cookies === 'expired' ? ['Why', y.reason] : null,
+      y.cookieFile ? ['Premium', y.premium === true ? 'Yes (256 kbps audio)' : y.premium === false
+        ? 'No' + (y.premiumSeenAt ? ' – lost; last confirmed ' + fmtWhen(y.premiumSeenAt) : '') : y.premiumSeenAt ? 'Last confirmed ' + fmtWhen(y.premiumSeenAt) : 'Not known yet'] : null,
+      y.cookieFile ? ['Last signed-in lookup', fmtWhen(y.lastOkAt)] : null,
+      y.cookieFile ? ['cookies.txt', f?.error ? y.cookieFile + ' – ' + f.error
+        : f ? y.cookieFile + ' · ' + f.count + ' cookies' + (f.signedIn ? '' : ' · no YouTube sign-in')
+          + (f.expires ? ' · sign-in cookies ' + (f.expired ? 'expired ' : 'until ') + new Date(f.expires).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : '') : '–'] : null,
+    ]),
+    y.cookies === 'ok' && y.alert !== 'botcheck' ? null : h('p', { class: 'hint' },
+      'YouTube invalidates ("rotates") exported cookies when the same login is used in a browser again.'),
+    y.cookies === 'ok' && y.alert !== 'botcheck' ? null : steps);
+}
+
 let lastApp = {};
 async function refreshSpeakers() {
   try {
     const s = await api('/api/status');
     document.getElementById('appver').textContent = 'v' + (s.app.version || '?');
+    showAccountAlert(s.app.youtube);
     speakerData = s.renderers; fetchedAt = performance.now();
     renderSpeakers(s.app);
   } catch (e) { toast(e.message); }
@@ -941,6 +1036,7 @@ async function refreshStats() {
   try {
     const [s, st] = await Promise.all([api('/api/stats'), api('/api/status')]);
     document.getElementById('appver').textContent = 'v' + (st.app.version || '?');
+    showAccountAlert(st.app.youtube);
     const c = s.counters, g = s.gauges, t = s.timers, hist = s.history;
     const res = t.resolve || {}, dlT = t.download || {}, soap = t.soap || {};
     const hits = c['resolve.cacheHits'] || 0, lookups = res.count || 0;
@@ -965,6 +1061,7 @@ async function refreshStats() {
             ['Slowest', ms(res.max)],
             ['SponsorBlock lookups', (c['sponsorblock.lookups'] || 0) + (c['sponsorblock.failed'] ? ' (' + c['sponsorblock.failed'] + ' failed)' : '')],
             ['SponsorBlock skips', (c['sponsorblock.skips'] || 0) + ' (' + fmtTime(c['sponsorblock.skippedSeconds'] || 0) + ' skipped)']])),
+        accountPanel(s.youtube),
         panel('Downloads and cache',
           dl([['Downloads', dlT.count || 0], ['Downloaded', fmtBytes(c['download.bytes'] || 0)], ['Average download', ms(dlT.avg)],
             ['Refused by YouTube (403)', c['download.forbidden'] || 0], ['Retries', c['download.retries'] || 0], ['Gave up', c['download.failed'] || 0],
@@ -997,6 +1094,10 @@ async function refreshStats() {
           ['Transport actions', r.actions?.supported ? r.actions.supported.filter((a) => !a.startsWith('Get')).join(', ') : 'not reported'],
           ['Allowed now', r.actions?.allowed ? r.actions.allowed.join(', ') || 'none' : 'not reported'], ['Volume', r.volume ? r.volume.raw + ' (range ' + r.volume.min + '–' + r.volume.max + (r.volume.rangeKnown ? '' : ', assumed') + ')' : '–'],
           ['Accepts', r.sink.length ? r.sink.join(', ') : 'not reported']])))));
+    if (scrollToAccount) {
+      scrollToAccount = false;
+      document.getElementById('youtube-account')?.scrollIntoView({ block: 'start' });
+    }
   } catch (e) { toast(e.message); }
 }
 setInterval(() => { if (current === 'stats' && !document.hidden) refreshStats(); }, 5000);
@@ -1124,7 +1225,13 @@ async function refreshSettings() {
 }
 document.addEventListener('focusin', (e) => { if (e.target.dataset?.key) sessionStorage.setItem('focus', e.target.dataset.key); });
 
-api('/api/status').then((s) => { document.getElementById('appver').textContent = 'v' + (s.app.version || '?'); }).catch(() => {});
+const loadAppStatus = () => api('/api/status').then((s) => {
+  document.getElementById('appver').textContent = 'v' + (s.app.version || '?');
+  showAccountAlert(s.app.youtube);
+}).catch(() => {});
+loadAppStatus();
+// Speakers and Stats refresh it themselves; the other views keep the banner current from here.
+setInterval(() => { if (!['speakers', 'stats'].includes(current) && !document.hidden) loadAppStatus(); }, 30000);
 window.addEventListener('hashchange', () => { const v = location.hash.slice(1); if (views[v] && v !== current) show(v); });
 show(views[location.hash.slice(1)] ? location.hash.slice(1) : 'speakers');
 </script>

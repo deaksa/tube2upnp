@@ -72,17 +72,20 @@ function csrfOk(req) {
   return !origin || origin === `http://${req.headers.host}`;
 }
 
-export function startStatusServer(config, { devices, mediaServer, settings, history = null, rediscover = () => {} }, log) {
+export function startStatusServer(config, { devices, mediaServer, settings, history = null, rediscover = () => {}, account = null }, log) {
   const me = os.hostname().toLowerCase();
   const allowedHosts = new Set([me, `${me}.local`, ...(config.statusHosts ?? []).map((h) => h.toLowerCase())]);
   const warnedHosts = new Set();
   const routes = [
     ['GET', /^\/api\/status$/, async () => ({
       app: { version: stats.info.version, uptimeS: Math.round((Date.now() - stats.started) / 1000),
-        outputFormat: config.outputFormat, prefetch: config.prefetch, gapless: config.gapless },
+        outputFormat: config.outputFormat, prefetch: config.prefetch, gapless: config.gapless,
+        youtube: account?.status() ?? null },
       renderers: devices.list(),
     })],
-    ['GET', /^\/api\/stats$/, async () => ({ ...stats.snapshot(), cache: await mediaServer.cacheInfo() })],
+    ['GET', /^\/api\/stats$/, async () => ({
+      ...stats.snapshot(), cache: await mediaServer.cacheInfo(), youtube: (await account?.details()) ?? null,
+    })],
     ['GET', /^\/api\/logs$/, async (_m, url) => ({ lines: recentLogs(Number(url.searchParams.get('after')) || 0) })],
     ['GET', /^\/api\/settings$/, async () => ({
       sponsorblock: { ...settings.sponsorblock, envEnabled: config.sponsorblock, envCategories: config.sponsorblockCategories },

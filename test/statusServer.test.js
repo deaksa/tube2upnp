@@ -51,7 +51,7 @@ async function start(t, cfg = {}) {
   const settings = await new Settings(conf, new Logger('none')).load();
   const history = cfg.history === false ? null : await new History(conf, new Logger('none')).load();
   const server = startStatusServer(conf,
-    { devices: fakeDevices(r), settings, history, rediscover: () => r.calls.push(['rediscover']),
+    { devices: fakeDevices(r), settings, history, rediscover: () => r.calls.push(['rediscover']), account: cfg.account,
       mediaServer: { cacheInfo: async () => ({ files: 0, bytes: 0, limitBytes: 1 }) } },
     new Logger('none'));
   await new Promise((res) => server.once('listening', res));
@@ -249,4 +249,18 @@ test('playback controls go to the renderer, behind the CSRF check', async (t) =>
   assert.equal((await post(base + '/api/renderers/r1/control', null, csrf)).status, 400, 'no body: no action');
   assert.equal((await post(base + '/api/renderers/r2/control', { action: 'next' }, csrf)).status, 404, 'offline');
   assert.deepEqual(r.calls.filter((c) => c[0] === 'control'), [['control', 'volume', 40]]);
+});
+
+test('every page gets the YouTube account alert; Stats gets the details', async (t) => {
+  const account = {
+    status: () => ({ alert: 'expired', alertSince: 5, cookies: 'expired', cookieFile: '/data/cookies.txt' }),
+    details: async () => ({ alert: 'expired', cookies: 'expired', file: { count: 3, signedIn: false } }),
+  };
+  const { base } = await start(t, { account });
+  const status = await (await fetch(base + '/api/status')).json();
+  assert.equal(status.app.youtube.alert, 'expired');
+  const stats = await (await fetch(base + '/api/stats')).json();
+  assert.equal(stats.youtube.file.count, 3);
+  const { base: plain } = await start(t);
+  assert.equal((await (await fetch(plain + '/api/status')).json()).app.youtube, null, 'none without an account');
 });

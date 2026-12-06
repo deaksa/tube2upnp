@@ -6,7 +6,8 @@
 # Protocol: one JSON request per line on stdin, one JSON reply per line on file descriptor 3.
 # yt-dlp itself may print to stdout/stderr; fd 3 is ours alone, so nothing can corrupt replies.
 #   {"id": 1, "op": "ping"}  -> {"id": 1, "ok": true, "result": {"version": "...", "fastJsc": bool}}
-#   {"id": 2, "op": "resolve", "args": [...], "url": "..."}  -> result: the info JSON (as --dump-json prints it)
+#   {"id": 2, "op": "resolve", "args": [...], "url": "..."}  -> result: the info JSON (as --dump-json prints it),
+#       plus "account": what the lookup showed about the YouTube account (also on failure)
 #   {"id": 3, "op": "download", "args": [...], "infoFile": "..."} -> result: null
 #   on failure: {"id": n, "ok": false, "error": "<yt-dlp's message>"}
 # "args" are yt-dlp command-line options, parsed by yt-dlp itself, so they mean exactly what
@@ -18,13 +19,18 @@ import sys
 
 import yt_dlp
 
-import ytdlp_jsc  # next to this script
+import ytdlp_account  # next to this script
+import ytdlp_jsc
 
 try:
     fast_jsc = ytdlp_jsc.install()
 except Exception as err:  # an optimisation: never a reason not to start
     print(f'preprocessed player cache unavailable: {err}', file=sys.stderr, flush=True)
     fast_jsc = False
+try:
+    ytdlp_account.install()
+except Exception as err:  # only for the status page: never a reason not to start
+    print(f'account checks unavailable: {err}', file=sys.stderr, flush=True)
 replies = os.fdopen(3, 'w', buffering=1, encoding='utf-8')
 
 
@@ -38,8 +44,11 @@ class Log:
         pass
 
     last_error = None
+    rotated = False  # "account cookies are no longer valid" during this request
 
     def warning(self, msg):
+        if 'account cookies are no longer valid' in msg:
+            Log.rotated = True
         print(msg, file=sys.stderr, flush=True)
 
     def error(self, msg):
@@ -55,6 +64,7 @@ def make(args):
 
 # One YoutubeDL per set of options, reused: it keeps YouTube's player code and solved
 # challenges in memory. Downloads write to a new file each time, so they get a fresh one.
+account = None  # what the last lookup showed about the YouTube account (ytdlp_account.py)
 resolvers = {}  # args -> (YoutubeDL, the cookie file's mtime it last loaded or saved)
 
 
@@ -91,13 +101,19 @@ def resolver_for(args):
 
 
 def handle(req):
+    global account
     op = req.get('op')
     if op == 'ping':
         return {'version': yt_dlp.version.__version__, 'fastJsc': fast_jsc}
     if op == 'resolve':
         ydl = resolver_for(req['args'])
         Log.last_error = None
-        info = ydl.extract_info(req['url'], download=False)
+        Log.rotated = False
+        ytdlp_account.before_lookup()
+        try:
+            info = ydl.extract_info(req['url'], download=False)
+        finally:
+            account = ytdlp_account.after_lookup(ydl, Log.rotated)
         if info is None:  # the command line's ignoreerrors: the error only went to the logger
             raise RuntimeError(Log.last_error or 'no video info')
         key = json.dumps(req['args'])
@@ -122,10 +138,13 @@ for line in sys.stdin:
         req = json.loads(line)
     except ValueError:
         continue
+    account = None
     try:
         reply = {'id': req.get('id'), 'ok': True, 'result': handle(req)}
     except BaseException as err:  # yt-dlp raises DownloadError, SystemExit on bad options, ...
         if isinstance(err, KeyboardInterrupt):
             raise
         reply = {'id': req.get('id'), 'ok': False, 'error': str(err) or type(err).__name__}
+    if account:
+        reply['account'] = account
     replies.write(json.dumps(reply) + '\n')

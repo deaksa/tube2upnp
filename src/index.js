@@ -110,7 +110,7 @@ async function main() {
   await mediaServer.start();
   const search = () => ssdp.search(RENDERER_ST, 3);
   if (config.statusPort) {
-    startStatusServer(config, { devices, mediaServer, settings, history, rediscover: search }, log.child('[status]'));
+    startStatusServer(config, { devices, mediaServer, settings, history, rediscover: search, account: resolver.account }, log.child('[status]'));
   }
 
   ssdp.on('alive', onAlive);
