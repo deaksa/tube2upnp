@@ -5,6 +5,7 @@
 
 import fsp from 'node:fs/promises';
 
+const MAX_COOKIE_FILE = 1024 * 1024; // a cookies.txt is a few KB
 const BOT_CHECK = /Sign in to confirm you.?re not a bot/i;
 const ROTATED = /account cookies are no longer valid/i;
 // Cookies that make a youtube.com session signed in. yt-dlp counts it signed in with
@@ -127,12 +128,20 @@ export class YoutubeAccount {
   async details() {
     const s = this.status();
     if (!this.cookieFile) return s;
+    // One open file for both its date and its contents: the file may be swapped meanwhile
+    // (a new cookies.txt copied in), and the two must describe the same one.
+    let fh;
     try {
-      const st = await fsp.stat(this.cookieFile);
-      if (st.size > 1024 * 1024) return { ...s, file: { error: 'Too big for a cookies.txt' } };
-      s.file = { ...summarizeCookies(await fsp.readFile(this.cookieFile, 'utf8'), this.now()), modified: st.mtimeMs };
+      fh = await fsp.open(this.cookieFile, 'r');
+      const st = await fh.stat();
+      const buf = Buffer.alloc(MAX_COOKIE_FILE + 1);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      s.file = bytesRead > MAX_COOKIE_FILE ? { error: 'Too big for a cookies.txt' }
+        : { ...summarizeCookies(buf.toString('utf8', 0, bytesRead), this.now()), modified: st.mtimeMs };
     } catch (err) {
       s.file = { error: err.code === 'ENOENT' ? 'Not found' : err.code === 'EACCES' ? 'Not readable' : err.message };
+    } finally {
+      await fh?.close();
     }
     return s;
   }

@@ -92,3 +92,11 @@ test('details read the cookie file, never its values', async () => {
   const missing = new YoutubeAccount({ ytdlpExtraArgs: ['--cookies', path.join(dir, 'nope.txt')] }, { info() {}, warn() {} });
   assert.equal((await missing.details()).file.error, 'Not found');
 });
+
+test('an oversized cookie file is reported, not read into the summary', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'acct-'));
+  const file = path.join(dir, 'cookies.txt');
+  writeFileSync(file, 'x'.repeat(1024 * 1024 + 10));
+  const a = new YoutubeAccount({ ytdlpExtraArgs: ['--cookies', file] }, { info() {}, warn() {} });
+  assert.equal((await a.details()).file.error, 'Too big for a cookies.txt');
+});
