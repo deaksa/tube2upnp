@@ -17,6 +17,10 @@ const PREFETCH_RETRY_MS = 30 * 1000;
 const PREFETCH_RETRY_MAX_MS = 10 * 60 * 1000;
 const MAX_UNPLAYABLE_IN_A_ROW = 5;
 const PREVIOUS_RESTARTS_AFTER_S = 5;
+// The YouTube app counts the position on by itself from the last state we sent. When it
+// drifts this far from the renderer's, send the position again (not more often than that).
+const DRIFT_RESYNC_S = 3;
+const DRIFT_RESYNC_EVERY_MS = 5000;
 // After yt-cast-receiver reconnects to YouTube on its own (see #receiverBroke): how often to
 // check whether the receiver can be restarted, how long after the last error, and how long
 // a paused track holds that off.
@@ -61,6 +65,7 @@ export class Renderer extends Player {
   #polling = false;
   #gaplessSupported = null; // null = unknown, learned from SetNextAVTransportURI
   #destroyed = false;
+  #told = null;            // what the app was last told: { position, at, playing }
   #receiverStale = null;   // { at, timer, pausedSince } after its YouTube connection broke
 
   /**
@@ -93,6 +98,10 @@ export class Renderer extends Player {
     this.nowPlaying = null;
     this.lastError = null;
     this.refresh(maxAge);
+    // yt-cast-receiver sends every state the Player emits to the app.
+    this.on('state', ({ current }) => {
+      this.#told = { position: current.position ?? 0, at: Date.now(), playing: current.status === PLAYER_STATUSES.PLAYING };
+    });
   }
 
   refresh(maxAge = this.maxAge) {
@@ -460,6 +469,22 @@ export class Renderer extends Player {
       return cached;
     }
     return this.resolver.resolve(videoId);
+  }
+
+  /**
+   * Is the app's clock off from the renderer's? The app counts on from what it was told, but
+   * the renderer can take longer to really start: a Yamaha switched on by the cast needs
+   * ~10 s before the position moves, so the app ran ahead by that much on the first track.
+   */
+  #appDrifted(c) {
+    const told = this.#told;
+    const p = this.#position;
+    if (!told?.playing || !p || this.#isStale(p.uri)) return false;
+    if (Date.now() - (c.driftSyncAt ?? 0) < (this.cfg.driftResyncEveryMs ?? DRIFT_RESYNC_EVERY_MS)) return false;
+    const now = Date.now();
+    const app = told.position + (now - told.at) / 1000;
+    const renderer = p.rel + (now - p.at) / 1000;
+    return Math.abs(app - renderer) > (this.cfg.driftResyncS ?? DRIFT_RESYNC_S);
   }
 
   /** Make `item` the current track (after we loaded it, or the renderer switched to it). */
@@ -1207,6 +1232,10 @@ export class Renderer extends Player {
           && this.status === PLAYER_STATUSES.PLAYING) {
         c.resyncAt = 0;
         await this.notifyExternalStateChange(); // same status, the renderer's position now
+      }
+      if (c && !c.resyncAt && this.status === PLAYER_STATUSES.PLAYING && this.#appDrifted(c)) {
+        c.driftSyncAt = Date.now();
+        await this.notifyExternalStateChange();
       }
       this.#maintainNext().catch(() => {}); // background: don't hold up polling
       this.#checkSkip().catch((err) => this.log.debug('SponsorBlock check failed:', err.message));

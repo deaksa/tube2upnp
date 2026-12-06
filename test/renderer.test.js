@@ -1029,3 +1029,25 @@ test('a broken YouTube connection never restarts the receiver mid-track', async 
   assert.equal(receiver().stops, 1, 'restarted once it stopped');
   await r.destroy();
 });
+
+test('when the renderer starts late (a Yamaha waking up), the app gets the real position again', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const { r } = setup(fake, { positionResyncMs: 50, driftResyncS: 0.5, driftResyncEveryMs: 300 });
+  await r.init();
+  r.setLogger(new Logger('none'));
+  const sent = [];
+  r.on('state', ({ current }) => sent.push({ status: current.status, position: current.position, at: Date.now() }));
+  fake.state.relTime = '0:00:00'; // PLAYING, but the clock doesn't move yet
+  await r.play({ id: A, client: { key: 'YT' } }, 0);
+  await wait(900);
+  const resent = sent.filter((s) => s.status === 1).slice(1);
+  assert.ok(resent.length >= 2, `sent again while the renderer stood still (${resent.length})`);
+  assert.ok(resent.every((s) => s.position === 0), 'with the renderer\'s position');
+  for (let i = 2; i < resent.length; i++) assert.ok(resent[i].at - resent[i - 1].at >= 280, 'not on every poll');
+
+  // It started: the app is told where it really is.
+  fake.state.relTime = '0:00:07';
+  await until(() => sent.at(-1).position === 7);
+  await r.destroy();
+});
