@@ -97,7 +97,7 @@ SSDP and DIAL use LAN multicast, so the container needs `network_mode: host`.
 
 Open `http://<host>:8080/` in a browser. It has five views:
 
-- **Speakers** shows each renderer's display: cover, title, progress, and the prepared next track. For each speaker it also shows:
+- **Speakers** shows each renderer's display: cover, title, progress, the stream quality, and the prepared next track. The quality is the codec, bitrate and sample rate, and what Tube2U[PnP] turns it into (e.g. "AAC 258 kbps · 44.1 kHz · high quality", or "MP3 192 kbps, from AAC 130 kbps"). For MP4 and FLAC it's read from the file in the cache, so it's what the speaker really gets. **History** shows it for each play, and the CSV export has it in a `quality` column. While a YouTube track plays, the display has **playback controls**: previous, play/pause, next, and a volume slider with − and + buttons (2% a tap, repeating while held). On a phone the buttons are big and centered, with the volume below; on a wide screen they share one row. A tap on the progress meter seeks there; arrow keys jump 10 s. "Previous" goes back to the start of the track once it has played a few seconds, as in the YouTube apps. The controls work like the app's own buttons, so connected YouTube apps follow along. The speaker's name and status light head each card. **Get TV code**, **Ignore** and **Remove** are in its "⋯" menu. **▾/▸** collapses a card to that one line, with what's playing. With several speakers, drag a card by its **⠿** handle, or use **Move up / Move down** in the menu, to change their order. The order and the collapsed cards are remembered in each browser, so a phone and a computer can differ. For each speaker it also shows:
   - its own icon, and a **Device page** link that opens the speaker's web page (settings, inputs) in a new tab, when the speaker has one;
   - the volume it reports, with dB where the speaker gives it (as an AV receiver's display shows it);
   - **Playing another source** when it's busy with something that isn't Tube2U[PnP], such as Spotify, radio or another input, with the title when the speaker tells.
@@ -158,7 +158,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 | `NAME_TEMPLATE` | `🔊 {name}` | Cast menu name. Placeholders: `{name}`, `{manufacturer}`, `{model}` |
 | `OUTPUT_FORMAT` | `auto` | `auto`, `direct`, `mp4`, `adts`, `flac` or `mp3` (see [Stream formats](#stream-formats)). The older `TRANSCODE=always`/`never` still works and means `mp3`/`direct`. |
 | `CACHE_MB` | `512` | Size cap for the disk cache (downloaded tracks and built `mp4`/`flac` files). When it's exceeded, the least recently played files are removed first. Files being downloaded or played, and the track just built, are never removed, even if that track alone is bigger than the cap. |
-| `CACHE_DIR` | `DATA_DIR/cache` | Where that cache lives. It's kept across restarts (in Docker, inside the data volume). Use **Clear cache** on the status page after changing `YTDLP_FORMAT`. |
+| `CACHE_DIR` | `DATA_DIR/cache` | Where that cache lives. It's kept across restarts (in Docker, inside the data volume). With `mp4`/`flac`, a track that's still in it starts without asking YouTube again (its title, artist and cover are kept next to the audio). Use **Clear cache** on the status page after changing `YTDLP_FORMAT`. |
 | `MP3_BITRATE` | `192k` | Bitrate for `mp3` |
 | `FLAC_BITS` | `16` | Bit depth for `flac`: `16` or `24` |
 | `YTDLP_FORMAT` | `bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best` | yt-dlp format selector |
@@ -167,6 +167,8 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 | `YTDLP_UPDATE_HOURS` | `24` | Self-update interval. `0` disables it. |
 | `YTDLP_UPDATE_CMD` | `yt-dlp -U` | Docker image default: pip upgrade inside the venv |
 | `YTDLP_UPDATE_ON_START` | `true` (Docker) | Update yt-dlp before every container start |
+| `YTDLP_WORKERS` | `2` | yt-dlp processes kept loaded between lookups and downloads, so a track doesn't wait for Python and yt-dlp to start, and YouTube's player code is parsed once per player version instead of for every track (its JS challenges take a few hundred ms instead of seconds). At start (and after a yt-dlp update) each one looks up a video once, so the first track you cast doesn't pay for loading YouTube's player. Each takes about 60 MB of RAM; the second starts only when two lookups overlap. `0` starts yt-dlp for every lookup. If the worker can't start (no Python that can `import yt_dlp`, e.g. the standalone yt-dlp binary), that happens automatically. |
+| `YTDLP_PYTHON` | next to `YTDLP_PATH`, else `python3` | The Python that runs those processes. It must be able to import yt-dlp; by default it's the one in yt-dlp's venv (the Docker image's `/opt/yt-dlp`, or pipx's). |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Remembered speakers and their ports, per-renderer screen IDs (so phones remember the receivers), settings, history and the cache |
 | `START_TIMEOUT_MS` | `12000` | With `auto`, try the next format if the renderer hasn't started playing by then |
 | `POLL_INTERVAL_MS` | `2000` | Transport-state polling while playing (used for end-of-track detection) |
@@ -203,7 +205,12 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
   - Update yt-dlp first. This happens automatically by default.
   - Next, add a PO-token provider: YouTube increasingly requires these tokens for downloads. yt-dlp's wiki has a PO Token Guide; the usual setup is the `bgutil-ytdlp-pot-provider` plugin plus its small companion container.
   - If the server's IP is flagged, pass browser cookies with `YTDLP_EXTRA_ARGS="--cookies /data/cookies.txt"`.
+- **Premium quality:** cookies from a YouTube Premium account also unlock YouTube's 256 kbps AAC (format 141), which the default `YTDLP_FORMAT` picks by itself. The status page then shows "AAC 258 kbps · high quality". Tracks already in the cache keep the quality they were downloaded with, so use **Clear cache** after setting up cookies.
 - A track that yt-dlp can't get at all (it needs a sign-in, or it's removed or region-locked) is skipped, and the queue goes on with the next one, as in the YouTube apps. After 5 such tracks in a row, playback stops, and the log tells you to check yt-dlp. A speaker that refuses to play (for example in standby) is never skipped through.
+
+**Music stops, the YouTube app takes over playback, and the status page doesn't answer for a while.**
+- That's the server standing still: a paused or saved VM, a host going to sleep, or a machine out of memory. The log then says `This process stood still for ...` or `The clock jumped forward ...`. Check the host's power settings and the VM's (no automatic checkpoints or "save" on host events, fixed memory).
+- YouTube drops the cast session meanwhile. Tube2U[PnP] then restarts that speaker's cast receiver once nothing plays, so the next cast starts cleanly. Until then the YouTube app may not follow playback (0:00, play button); casting again after the restart fixes it.
 
 **Seeking.** With `direct`, `mp4` and `flac` the renderer seeks natively. With `adts` and `mp3`, Tube2U[PnP] restarts the stream from the new position, so a seek takes a second or two longer.
 

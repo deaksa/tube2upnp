@@ -16,6 +16,17 @@ import { YamahaExtendedControl } from './yamaha.js';
 const PREFETCH_RETRY_MS = 30 * 1000;
 const PREFETCH_RETRY_MAX_MS = 10 * 60 * 1000;
 const MAX_UNPLAYABLE_IN_A_ROW = 5;
+const PREVIOUS_RESTARTS_AFTER_S = 5;
+// The YouTube app counts the position on by itself from the last state we sent. When it
+// drifts this far from the renderer's, send the position again (not more often than that).
+const DRIFT_RESYNC_S = 3;
+const DRIFT_RESYNC_EVERY_MS = 5000;
+// After yt-cast-receiver reconnects to YouTube on its own (see #receiverBroke): how often to
+// check whether the receiver can be restarted, how long after the last error, and how long
+// a paused track holds that off.
+const RECEIVER_CHECK_MS = 15 * 1000;
+const RECEIVER_SETTLE_MS = 10 * 1000;
+const RECEIVER_PAUSED_MAX_MS = 10 * 60 * 1000;
 
 export class Renderer extends Player {
   #call;
@@ -54,6 +65,8 @@ export class Renderer extends Player {
   #polling = false;
   #gaplessSupported = null; // null = unknown, learned from SetNextAVTransportURI
   #destroyed = false;
+  #told = null;            // what the app was last told: { position, at, playing }
+  #receiverStale = null;   // { at, timer, pausedSince } after its YouTube connection broke
 
   /**
    * @param {object} p
@@ -85,6 +98,10 @@ export class Renderer extends Player {
     this.nowPlaying = null;
     this.lastError = null;
     this.refresh(maxAge);
+    // yt-cast-receiver sends every state the Player emits to the app.
+    this.on('state', ({ current }) => {
+      this.#told = { position: current.position ?? 0, at: Date.now(), playing: current.status === PLAYER_STATUSES.PLAYING };
+    });
   }
 
   refresh(maxAge = this.maxAge) {
@@ -99,7 +116,7 @@ export class Renderer extends Player {
   /** Title of the prepared next track, for the status page. */
   get upNext() {
     const q = this.#queued;
-    return q ? { title: q.item.info.title, gapless: q.sentToRenderer } : null;
+    return q ? { title: q.item.info.title, artist: q.item.info.artist || null, gapless: q.sentToRenderer } : null;
   }
 
   get connectedSenders() {
@@ -192,7 +209,7 @@ export class Renderer extends Player {
         model: desc.modelName || 'UPnP Renderer',
       },
       dataStore: this.#store,
-      logger: this.baseLog.child(`[ytcr ${desc.friendlyName}]`),
+      logger: this.#receiverLogger(this.baseLog.child(`[ytcr ${desc.friendlyName}]`)),
       logLevel: this.cfg.logLevel,
     });
     this.#receiver.enableAutoplayOnConnect(this.cfg.autoplayOnConnect);
@@ -210,9 +227,76 @@ export class Renderer extends Player {
     return true;
   }
 
+  /**
+   * The logger handed to yt-cast-receiver, watching for one error. When its connection to
+   * YouTube breaks (a network drop, the VM paused), it gets a new lounge token and carries
+   * on without telling us, and that session can stay half-working: commands from the app
+   * still arrive, but the app no longer takes our status (it shows 0:00 and a play button),
+   * and reconnecting the app doesn't help. Only a fresh start does.
+   */
+  #receiverLogger(logger) {
+    const error = logger.error.bind(logger);
+    logger.error = (...m) => {
+      error(...m);
+      if (typeof m[0] === 'string' && m[0].includes('RPC connection terminated due to error')) this.#receiverBroke();
+    };
+    return logger;
+  }
+
+  #receiverBroke() {
+    if (this.#destroyed) return;
+    if (this.#receiverStale) {
+      this.#receiverStale.at = Date.now();
+      return;
+    }
+    this.#receiverStale = { at: Date.now(), pausedSince: null, timer: setInterval(() => this.#checkReceiver(), this.cfg.receiverCheckMs ?? RECEIVER_CHECK_MS) };
+    this.#receiverStale.timer.unref?.();
+    this.log.info('YouTube connection broke - the cast receiver will restart once nothing is playing');
+  }
+
+  /** Restart the receiver once its YouTube connection settled and nothing plays (that would stop it). */
+  #checkReceiver() {
+    const stale = this.#receiverStale;
+    if (!stale || this.#destroyed || !this.#receiver) return;
+    if (Date.now() - stale.at < (this.cfg.receiverSettleMs ?? RECEIVER_SETTLE_MS)) return; // errors in a burst: let them pass
+    if (this.status === PLAYER_STATUSES.PLAYING || this.status === PLAYER_STATUSES.LOADING) {
+      stale.pausedSince = null;
+      return;
+    }
+    // Paused: it may be resumed from the app (commands still arrive); not forever, though.
+    if (this.status === PLAYER_STATUSES.PAUSED) {
+      stale.pausedSince ??= Date.now();
+      if (Date.now() - stale.pausedSince < RECEIVER_PAUSED_MAX_MS) return;
+    }
+    this.#clearReceiverStale();
+    this.#restartReceiver().catch(() => {});
+  }
+
+  #clearReceiverStale() {
+    clearInterval(this.#receiverStale?.timer);
+    this.#receiverStale = null;
+  }
+
+  async #restartReceiver() {
+    const receiver = this.#receiver;
+    this.log.warn('Restarting the cast receiver after its YouTube connection broke');
+    try {
+      if (receiver.status === 'running') await receiver.stop();
+      if (this.#destroyed || this.#receiver !== receiver) return;
+      await receiver.start();
+      this.log.info(`Cast receiver "${this.name}" ready again`);
+    } catch (err) {
+      // Leave it to the device manager, as when the receiver terminates by itself.
+      this.lastError = `Receiver restart failed: ${err.message}`;
+      this.log.error(this.lastError);
+      this.onTerminate?.(err);
+    }
+  }
+
   async destroy() {
     // A load, prefetch or poll still in flight must not bring polling back afterwards.
     this.#destroyed = true;
+    this.#clearReceiverStale();
     this.#loadSeq++;
     this.#current = null;
     this.#queued = null;
@@ -341,20 +425,21 @@ export class Renderer extends Player {
 
   /** Resolve, build (mp4/flac) and register a track; returns everything needed to play it. */
   async #prepareItem(video, position, format = null, offsetStart = false) {
-    const info = await this.resolver.resolve(video.id);
+    const info = await this.#trackInfo(video.id, format);
     format ??= this.#chooseFormat(info.mime);
     const mime = mimeOf(format, info.mime);
     // Seekable formats start at 0 and use AVTransport Seek; streams start ffmpeg at the offset.
     const startAt = (offsetStart || !FORMATS[format].seekable) && position > 1 ? Math.floor(position) : 0;
     const current = { video, format, startAt, mime: info.mime, loadedAt: 0, fetched: false, streamPath: null };
     const entry = {
-      videoId: video.id, format, ext: info.ext, startAt,
+      videoId: video.id, format, ext: info.ext, startAt, info,
       onRequest: () => {
         if (!current.fetched) this.log.info(`Renderer started fetching the stream (${format})`);
         current.fetched = true;
       },
     };
-    await this.media.prepare(entry); // mp4/flac: build the file before the renderer asks for it
+    const prepared = await this.media.prepare(entry); // mp4/flac: build the file before the renderer asks for it
+    const quality = streamQuality(format, info, prepared?.sourceAudio, this.cfg);
     const streamPath = this.media.register(entry);
     current.streamPath = streamPath;
     const url = `http://${this.#ip}:${this.cfg.mediaPort}${streamPath}`;
@@ -369,7 +454,37 @@ export class Renderer extends Player {
       duration: Math.max(0, info.duration - startAt),
       isVideo: mime.startsWith('video/'),
     });
-    return { current, info, format, mime, url, streamPath, metadata };
+    return { current, info, format, mime, url, streamPath, metadata, quality };
+  }
+
+  /**
+   * The track's details: from the cache when its audio is there and will be played from a
+   * file (mp4/flac), which saves a yt-dlp lookup of a few seconds; else from yt-dlp.
+   */
+  async #trackInfo(videoId, format) {
+    const cached = await this.media.cachedInfo?.(videoId).catch(() => null);
+    if (cached && FILE_FORMATS.includes(format ?? this.#chooseFormat(cached.mime))) {
+      this.log.info(`"${cached.title}" is in the cache - starting it without a lookup`);
+      stats.inc('resolve.skippedCached');
+      return cached;
+    }
+    return this.resolver.resolve(videoId);
+  }
+
+  /**
+   * Is the app's clock off from the renderer's? The app counts on from what it was told, but
+   * the renderer can take longer to really start: a Yamaha switched on by the cast needs
+   * ~10 s before the position moves, so the app ran ahead by that much on the first track.
+   */
+  #appDrifted(c) {
+    const told = this.#told;
+    const p = this.#position;
+    if (!told?.playing || !p || this.#isStale(p.uri)) return false;
+    if (Date.now() - (c.driftSyncAt ?? 0) < (this.cfg.driftResyncEveryMs ?? DRIFT_RESYNC_EVERY_MS)) return false;
+    const now = Date.now();
+    const app = told.position + (now - told.at) / 1000;
+    const renderer = p.rel + (now - p.at) / 1000;
+    return Math.abs(app - renderer) > (this.cfg.driftResyncS ?? DRIFT_RESYNC_S);
   }
 
   /** Make `item` the current track (after we loaded it, or the renderer switched to it). */
@@ -386,6 +501,7 @@ export class Renderer extends Player {
     this.nowPlaying = {
       videoId: item.current.video.id, title: item.info.title, artist: item.info.artist,
       duration: item.info.duration, format: item.format, thumbnail: item.info.thumbnail,
+      quality: item.quality ?? null,
     };
     this.#position = { rel: item.current.startAt, dur: item.info.duration, at: Date.now() };
     this.lastError = null;
@@ -478,7 +594,7 @@ export class Renderer extends Player {
       this.history.record({
         videoId: c.video.id, info: this.nowPlaying ?? {}, udn: this.udn, speakerName: this.name,
         senders: this.connectedSenders.map((s) => s.user?.name ?? s.name).filter(Boolean),
-        format: c.format, playedS: l.playedMs / 1000,
+        format: c.format, quality: qualityLabel(this.nowPlaying?.quality), playedS: l.playedMs / 1000,
       });
     } catch (err) {
       this.log.warn('Could not record play history:', err.message);
@@ -805,6 +921,51 @@ export class Renderer extends Player {
     };
   }
 
+  /** The volume the status page's slider sets: RenderingControl, the same as the YouTube app's, in percent. */
+  #controlVolume() {
+    const v = this.#volume;
+    if (!v) return null;
+    const { min, max } = this.#volumeRange ?? { min: 0, max: 100 };
+    return Math.round(((Math.min(max, Math.max(min, v.raw)) - min) / (max - min)) * 100);
+  }
+
+  /**
+   * Playback controls from the status page. They go through yt-cast-receiver's Player, like
+   * the app's own buttons, so connected YouTube apps follow along. Only for our own track.
+   * @param {'pause'|'resume'|'next'|'previous'|'seek'|'volume'} action
+   * @param {number} [value] - seek: seconds; volume: percent of the device's range
+   */
+  async control(action, value) {
+    const fail = (status, message) => Object.assign(new Error(message), { status });
+    if (!this.nowPlaying || ![PLAYER_STATUSES.PLAYING, PLAYER_STATUSES.PAUSED].includes(this.status)) {
+      throw fail(409, 'Nothing from YouTube is playing on this speaker');
+    }
+    const number = () => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) throw fail(400, `"${action}" needs a number`);
+      return value;
+    };
+    switch (action) {
+      case 'pause': return this.pause();
+      case 'resume': return this.resume();
+      case 'next': return this.next();
+      case 'previous': {
+        // Like the YouTube apps: a few seconds in, "previous" goes back to the start of this track.
+        // Player.previous() with nothing before it would stop playback instead.
+        if ((await this.getPosition()) > PREVIOUS_RESTARTS_AFTER_S || !this.getNavInfo().hasPrevious) return this.seek(0);
+        return this.previous();
+      }
+      case 'seek': return this.seek(Math.max(0, Math.min(number(), Math.max(0, (this.nowPlaying.duration || Infinity) - 1))));
+      case 'volume': {
+        const pct = Math.max(0, Math.min(100, number()));
+        const { min, max } = this.#volumeRange ?? { min: 0, max: 100 };
+        const ok = await this.setVolume({ level: Math.round(min + (pct / 100) * (max - min)), muted: false });
+        this.refreshVolume().catch(() => {}); // the dB and YXC numbers on the page
+        return ok;
+      }
+      default: throw fail(400, `Unknown action "${action}"`);
+    }
+  }
+
   async doGetPosition() {
     const c = this.#current;
     if (c?.stoppedAt != null) return c.stoppedAt;
@@ -921,6 +1082,7 @@ export class Renderer extends Player {
       soap: { ...this.#soap, avgMs: this.#soap.calls ? Math.round(this.#soap.totalMs / this.#soap.calls) : null },
       polls: this.#polls,
       volume: this.#volumeInfo(),
+      volumeControl: this.#controlVolume(),
       lastSeenS: Math.round((Date.now() - this.lastSeen) / 1000),
     };
   }
@@ -1071,6 +1233,10 @@ export class Renderer extends Player {
         c.resyncAt = 0;
         await this.notifyExternalStateChange(); // same status, the renderer's position now
       }
+      if (c && !c.resyncAt && this.status === PLAYER_STATUSES.PLAYING && this.#appDrifted(c)) {
+        c.driftSyncAt = Date.now();
+        await this.notifyExternalStateChange();
+      }
       this.#maintainNext().catch(() => {}); // background: don't hold up polling
       this.#checkSkip().catch((err) => this.log.debug('SponsorBlock check failed:', err.message));
     } else if (state === 'PAUSED_PLAYBACK') {
@@ -1094,6 +1260,37 @@ export class Renderer extends Player {
       await this.next();
     }
   }
+}
+
+const CODEC_NAMES = { aac: 'AAC', mp4a: 'AAC', opus: 'Opus', vorbis: 'Vorbis', mp3: 'MP3', flac: 'FLAC' };
+
+/**
+ * What the speaker gets: the source audio (codec, bitrate, sample rate) and what we turn it
+ * into. For mp4/flac it's the file on disk (`probed`), which can predate the current
+ * extraction; otherwise yt-dlp's format. 200 kbps and up is YouTube's high (Premium) tier.
+ */
+export function streamQuality(format, info, probed, cfg = {}) {
+  const src = probed ?? { codec: info.acodec, kbps: info.abr, sampleRate: info.asr };
+  const codecKey = String(src.codec ?? '').toLowerCase().split('.')[0];
+  const codec = CODEC_NAMES[codecKey] ?? (codecKey || null);
+  if (!codec && !src.kbps) return null;
+  const kbps = src.kbps ? Math.round(src.kbps) : null;
+  return {
+    codec, kbps, sampleRate: src.sampleRate || null,
+    youtubeFormat: probed ? null : info.formatId ?? null, // a cached file may come from another one
+    high: (kbps ?? 0) >= 200,
+    output: format,
+    outputKbps: format === 'mp3' ? Number.parseInt(cfg.mp3Bitrate, 10) || null : null,
+  };
+}
+
+/** Short form for the history: "AAC 258 kbps", "MP3 192 kbps from AAC 130 kbps". */
+export function qualityLabel(q) {
+  if (!q) return null;
+  const src = [q.codec, q.kbps ? `${q.kbps} kbps` : null].filter(Boolean).join(' ');
+  if (q.output === 'mp3') return `MP3${q.outputKbps ? ` ${q.outputKbps} kbps` : ''} from ${src}`;
+  if (q.output === 'flac') return `FLAC from ${src}`;
+  return src;
 }
 
 /** "RX-V4A", not "RX-V4A V4A": some devices repeat the model number in the name. */
