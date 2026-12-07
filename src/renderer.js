@@ -27,6 +27,8 @@ const DRIFT_RESYNC_EVERY_MS = 5000;
 const RECEIVER_CHECK_MS = 15 * 1000;
 const RECEIVER_SETTLE_MS = 10 * 1000;
 const RECEIVER_PAUSED_MAX_MS = 10 * 60 * 1000;
+// An app that found us over DIAL normally connects within a few seconds.
+const SENDER_CONNECT_TIMEOUT_MS = 20 * 1000;
 
 export class Renderer extends Player {
   #call;
@@ -67,6 +69,8 @@ export class Renderer extends Player {
   #destroyed = false;
   #told = null;            // what the app was last told: { position, at, playing }
   #receiverStale = null;   // { at, timer, pausedSince } after its YouTube connection broke
+  #connectWatch = null;    // timer: an app is connecting (DIAL); a sender should follow
+  #connectFailures = 0;    // connections that never came, in a row
 
   /**
    * @param {object} p
@@ -198,7 +202,16 @@ export class Renderer extends Player {
       this.log.info(`Stream format set to "${override}" for this renderer`);
     }
 
-    this.#receiver = this.createReceiver(this, {
+    this.#receiver = this.#newReceiver();
+    await this.#receiver.start();
+    this.log.info(`Cast receiver "${this.name}" ready on ${this.#ip}:${this.port}`);
+    return true;
+  }
+
+  /** A new yt-cast-receiver for this speaker (at start, and to replace one that broke). */
+  #newReceiver() {
+    const desc = this.description;
+    const receiver = this.createReceiver(this, {
       // DIAL answers on every interface unless ADVERTISE_IP pins it (phone and speaker
       // may live on different VLANs).
       dial: { port: this.port, ...(this.cfg.advertiseIp ? { bindToAddresses: [this.cfg.advertiseIp] } : {}) },
@@ -212,19 +225,19 @@ export class Renderer extends Player {
       logger: this.#receiverLogger(this.baseLog.child(`[ytcr ${desc.friendlyName}]`)),
       logLevel: this.cfg.logLevel,
     });
-    this.#receiver.enableAutoplayOnConnect(this.cfg.autoplayOnConnect);
-    this.#receiver.on('senderConnect', (s) => this.log.info(`Sender connected: ${s.user?.name ?? s.name}`));
-    this.#receiver.on('senderDisconnect', (s) => this.log.info(`Sender disconnected: ${s.user?.name ?? s.name}`));
-    this.#receiver.on('error', (err) => this.log.warn('Cast receiver error:', err.message));
-    this.#receiver.on('terminate', (err) => {
+    receiver.enableAutoplayOnConnect(this.cfg.autoplayOnConnect);
+    receiver.on('senderConnect', (s) => {
+      this.#senderConnected();
+      this.log.info(`Sender connected: ${s.user?.name ?? s.name}`);
+    });
+    receiver.on('senderDisconnect', (s) => this.log.info(`Sender disconnected: ${s.user?.name ?? s.name}`));
+    receiver.on('error', (err) => this.log.warn('Cast receiver error:', err.message));
+    receiver.on('terminate', (err) => {
       this.lastError = `Receiver terminated: ${err.message}`;
       this.log.error(this.lastError);
       this.onTerminate?.(err); // the device manager restarts it
     });
-
-    await this.#receiver.start();
-    this.log.info(`Cast receiver "${this.name}" ready on ${this.#ip}:${this.port}`);
-    return true;
+    return receiver;
   }
 
   /**
@@ -240,7 +253,47 @@ export class Renderer extends Player {
       error(...m);
       if (typeof m[0] === 'string' && m[0].includes('RPC connection terminated due to error')) this.#receiverBroke();
     };
+    const info = logger.info.bind(logger);
+    logger.info = (...m) => {
+      info(...m);
+      if (typeof m[0] === 'string' && m[0].includes('Connecting sender through DIAL')) this.#senderConnecting();
+    };
     return logger;
+  }
+
+  /**
+   * An app found us (DIAL) and connects through YouTube's servers. A receiver whose session
+   * broke still answers DIAL, so the app shows it but spins forever: if no sender connects
+   * in time, replace the receiver. The app connects when the user taps it again.
+   */
+  #senderConnecting() {
+    if (this.#destroyed || this.#connectWatch) return;
+    this.#connectWatch = setTimeout(() => {
+      this.#connectWatch = null;
+      if (this.#destroyed || this.status === PLAYER_STATUSES.PLAYING || this.status === PLAYER_STATUSES.LOADING) return;
+      // Someone is connected (an app tapping cast again need not reconnect): it works.
+      if (this.connectedSenders.length) return;
+      this.#connectFailures++;
+      if (this.#connectFailures > 1) {
+        // A new receiver didn't help either: let the device manager start this speaker afresh.
+        this.#connectFailures = 0;
+        this.lastError = 'Apps could not connect, even after a new cast receiver';
+        this.log.error(`${this.lastError} - restarting the speaker`);
+        this.onTerminate?.(new Error(this.lastError));
+        return;
+      }
+      this.log.warn(`No sender connected within ${Math.round((this.cfg.senderConnectTimeoutMs ?? SENDER_CONNECT_TIMEOUT_MS) / 1000)} s`
+        + ' of an app connecting - replacing the cast receiver');
+      this.#clearReceiverStale();
+      this.#restartReceiver().catch(() => {});
+    }, this.cfg.senderConnectTimeoutMs ?? SENDER_CONNECT_TIMEOUT_MS);
+    this.#connectWatch.unref?.();
+  }
+
+  #senderConnected() {
+    clearTimeout(this.#connectWatch);
+    this.#connectWatch = null;
+    this.#connectFailures = 0;
   }
 
   #receiverBroke() {
@@ -278,12 +331,22 @@ export class Renderer extends Player {
   }
 
   async #restartReceiver() {
-    const receiver = this.#receiver;
-    this.log.warn('Restarting the cast receiver after its YouTube connection broke');
+    // A new receiver, not stop() and start() of the old one: after YouTube dropped its session
+    // ("Unknown SID") a restarted receiver still answered DIAL but no app could connect;
+    // only starting afresh helped. The old one is silenced first so its own end (a
+    // 'terminate' while stopping) can't reach the device manager.
+    const old = this.#receiver;
+    this.log.warn('Replacing the cast receiver after its YouTube connection broke');
+    old.removeAllListeners();
     try {
-      if (receiver.status === 'running') await receiver.stop();
-      if (this.#destroyed || this.#receiver !== receiver) return;
-      await receiver.start();
+      if (old.status === 'running') await old.stop();
+    } catch (err) {
+      this.log.debug('Stopping the old cast receiver failed:', err.message);
+    }
+    if (this.#destroyed || this.#receiver !== old) return;
+    try {
+      this.#receiver = this.#newReceiver();
+      await this.#receiver.start();
       this.log.info(`Cast receiver "${this.name}" ready again`);
     } catch (err) {
       // Leave it to the device manager, as when the receiver terminates by itself.
@@ -297,6 +360,7 @@ export class Renderer extends Player {
     // A load, prefetch or poll still in flight must not bring polling back afterwards.
     this.#destroyed = true;
     this.#clearReceiverStale();
+    clearTimeout(this.#connectWatch);
     this.#loadSeq++;
     this.#current = null;
     this.#queued = null;
