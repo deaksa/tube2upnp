@@ -205,6 +205,12 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
   - Update yt-dlp first. This happens automatically by default.
   - Next, add a PO-token provider: YouTube increasingly requires these tokens for downloads. yt-dlp's wiki has a PO Token Guide; the usual setup is the `bgutil-ytdlp-pot-provider` plugin plus its small companion container.
   - If the server's IP is flagged, pass browser cookies with `YTDLP_EXTRA_ARGS="--cookies /data/cookies.txt"`.
+- **Expired cookies:** YouTube invalidates ("rotates") exported cookies once the same login is used in a browser again. Tube2U[PnP] notices it during lookups and shows a banner on the status page. Hide the banner with ×, and a small reminder stays next to the version until the cookies work again. The same happens when YouTube's bot check makes lookups fail. **Stats for nerds → YouTube account** shows:
+  - whether the cookies sign in, and whether Premium was confirmed;
+  - what the cookie file holds: the number of cookies and when the sign-in cookies expire, never their values;
+  - the steps to export new cookies.
+
+  Copy the new file over the old one; no restart needed.
 - **Premium quality:** cookies from a YouTube Premium account also unlock YouTube's 256 kbps AAC (format 141), which the default `YTDLP_FORMAT` picks by itself. The status page then shows "AAC 258 kbps · high quality". Tracks already in the cache keep the quality they were downloaded with, so use **Clear cache** after setting up cookies.
 - A track that yt-dlp can't get at all (it needs a sign-in, or it's removed or region-locked) is skipped, and the queue goes on with the next one, as in the YouTube apps. After 5 such tracks in a row, playback stops, and the log tells you to check yt-dlp. A speaker that refuses to play (for example in standby) is never skipped through.
 

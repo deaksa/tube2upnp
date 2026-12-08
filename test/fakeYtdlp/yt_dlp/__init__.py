@@ -26,6 +26,7 @@ class YoutubeDL:
         self.logger = opts['logger']
         self.params = opts
         self.jar = None  # the cookies, as read when created (like yt-dlp's cookie jar)
+        self.ie = None
         if opts['cookiefile']:
             with open(opts['cookiefile']) as f:
                 self.jar = f.read()
@@ -47,14 +48,32 @@ class YoutubeDL:
     def sanitize_info(self, info):
         return info
 
+    def get_info_extractor(self, name):
+        from .extractor.youtube import YoutubeIE
+        if self.ie is None:
+            self.ie = YoutubeIE()
+        return self.ie
+
     def extract_info(self, url, download=False):
         vid = url.rsplit('=', 1)[-1]
+        # The account, as the real extractor sees it: signed in if the cookies have LOGIN_INFO;
+        # "rotatedxxxx" plays YouTube clearing them mid-session.
+        ie = self.get_info_extractor('Youtube')
+        ie.auth = 'LOGIN_INFO' in (self.jar or '')
+        if vid == 'rotatedxxxx' and ie.auth:
+            self.logger.warning('WARNING: [youtube] The provided YouTube account cookies are no longer valid. '
+                                'They have likely been rotated in the browser as a security measure.')
+            ie.auth = False
+            self.jar = self.jar.replace('LOGIN_INFO', 'gone')
+        ie._is_premium_subscriber({'premium': 'PREMIUM' in (self.jar or '')})
         if vid == 'unavailable':
             raise Exception('ERROR: [youtube] unavailable: Video unavailable')
         if vid == 'ignoredxxxx':
             # The command line's ignoreerrors: yt-dlp logs the error and returns nothing.
             self.logger.error('ERROR: [youtube] ignoredxxxx: Video unavailable. This video is not available')
             return None
+        if vid == 'botcheckxxx':
+            raise Exception("ERROR: [youtube] botcheckxxx: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies")
         if vid == 'crashcrashx':
             os._exit(3)
         if vid == 'hanghanghan':

@@ -155,3 +155,19 @@ test('a cookies.txt replaced while running is loaded, never overwritten with the
   assert.equal(JSON.parse(await w.run(msg, 5000)).cookies, 'new', 'reloaded');
   assert.equal(readFileSync(file, 'utf8'), 'new', 'not overwritten with the old ones');
 });
+
+test('lookups report the YouTube account: signed in, Premium, rotated cookies, bot check', { skip }, async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'acct-'));
+  const file = path.join(dir, 'cookies.txt');
+  writeFileSync(file, 'LOGIN_INFO SAPISID PREMIUM'); // what the stand-in yt_dlp looks for
+  const r = new Resolver(config({ ytdlpExtraArgs: ['--cookies', file] }), quiet);
+  t.after(() => r.workers.stop());
+  await r.resolve('aaaaaaaaaaa');
+  assert.deepEqual([r.account.status().cookies, r.account.status().premium], ['ok', true]);
+  await r.resolve('rotatedxxxx'); // YouTube clears the sign-in mid-session
+  assert.deepEqual([r.account.status().cookies, r.account.status().alert], ['expired', 'expired']);
+  await assert.rejects(r.resolve('botcheckxxx'), /not a bot/);
+  assert.equal(r.account.status().alert, 'botcheck');
+  await r.resolve('bbbbbbbbbbb');
+  assert.equal(r.account.status().alert, 'expired', 'the bot check is over; the cookies are still expired');
+});

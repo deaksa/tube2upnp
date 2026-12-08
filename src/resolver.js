@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { writeFile, rm } from 'node:fs/promises';
 import { stats } from './stats.js';
 import { YtdlpWorkers } from './ytdlpWorker.js';
+import { YoutubeAccount } from './account.js';
 
 const execFileP = promisify(execFile);
 
@@ -45,7 +46,10 @@ export class Resolver {
     this.cfg = config;
     this.log = logger;
     // yt-dlp kept loaded between lookups (YTDLP_WORKERS=0: run it once per lookup).
-    this.workers = config.ytdlpWorkers > 0 ? new YtdlpWorkers(config, logger) : null;
+    // What lookups show about the account in the cookies, for the status page.
+    this.account = new YoutubeAccount(config, logger);
+    this.workers = config.ytdlpWorkers > 0
+      ? new YtdlpWorkers(config, logger, { onAccount: (a) => this.account.observe(a) }) : null;
   }
 
   /**
@@ -92,6 +96,8 @@ export class Resolver {
     const results = await this.workers.runOnAll(
       { op: 'resolve', args: this.#args(), url: `https://www.youtube.com/watch?v=${WARM_UP_VIDEO}` }, this.cfg.ytdlpTimeoutMs);
     const ok = results.filter((r) => r.status === 'fulfilled').length;
+    if (ok) this.account.lookupOk();
+    for (const r of results) if (r.status === 'rejected') this.account.lookupFailed(r.reason?.message);
     if (ok) this.log.info(`yt-dlp warmed up in ${Date.now() - started} ms (${ok} process${ok > 1 ? 'es' : ''})`);
     for (const r of results) if (r.status === 'rejected') this.log.debug('yt-dlp warm-up failed:', r.reason?.message);
   }
@@ -114,9 +120,11 @@ export class Resolver {
       stdout = await this.#lookup(args, url);
     } catch (err) {
       stats.inc('resolve.failed');
+      this.account.lookupFailed(`${err.message ?? ''}\n${err.stderr ?? ''}`);
       const detail = (err.stderr || err.message || '').toString().trim().split('\n').slice(-3).join(' | ');
       throw new Error(`yt-dlp failed for ${videoId}: ${detail}`);
     }
+    this.account.lookupOk();
     stats.time('resolve', Date.now() - started);
 
     const j = JSON.parse(stdout);
@@ -163,10 +171,11 @@ export class Resolver {
       }
     }
     // execFile, not exec: the video ID never touches a shell.
-    const { stdout } = await execFileP(this.cfg.ytdlpPath, ['--dump-json', ...args, '--', url], {
+    const { stdout, stderr } = await execFileP(this.cfg.ytdlpPath, ['--dump-json', ...args, '--', url], {
       timeout: this.cfg.ytdlpTimeoutMs,
       maxBuffer: 32 * 1024 * 1024,
     });
+    this.account.observeText(String(stderr ?? '')); // no worker to say more about the account
     return stdout;
   }
 }
