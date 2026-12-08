@@ -23,6 +23,7 @@ class FakeReceiver extends EventEmitter {
 function setup(fake, overrides = {}, dataDir = mkdtempSync(path.join(tmpdir(), 'tube2upnp-')), extraDeps = {}) {
   let receiverOpts;
   let receiver;
+  const receivers = [];
   const registered = [];
   const resolves = [];
   const config = {
@@ -45,11 +46,11 @@ function setup(fake, overrides = {}, dataDir = mkdtempSync(path.join(tmpdir(), '
           return `/stream/${String(registered.length).padStart(32, '0')}.${e.format === 'direct' ? e.ext : e.format}`;
         },
       },
-      createReceiver: (_p, opts) => { receiverOpts = opts; return (receiver = new FakeReceiver()); },
+      createReceiver: (_p, opts) => { receiverOpts = opts; receivers.push(receiver = new FakeReceiver()); return receiver; },
       ...extraDeps,
     },
   });
-  return { r, registered, resolves, opts: () => receiverOpts, receiver: () => receiver };
+  return { r, registered, resolves, opts: () => receiverOpts, receiver: () => receiver, receivers };
 }
 
 test('init handles embedded renderer and names the receiver', async (t) => {
@@ -987,36 +988,37 @@ test('a track cached as a file starts without a yt-dlp lookup; streamed formats 
   assert.equal(entries[0].info.fromCache, true, 'the media server is told the details came from the cache');
 });
 
-test('after its YouTube connection broke, the cast receiver restarts once, when nothing plays', async (t) => {
+test('after its YouTube connection broke, the cast receiver is replaced once, when nothing plays', async (t) => {
   const fake = await startFakeRenderer();
   t.after(() => fake.server.close());
-  const { r, opts, receiver } = setup(fake, { receiverCheckMs: 20, receiverSettleMs: 60 });
+  const { r, opts, receivers } = setup(fake, { receiverCheckMs: 20, receiverSettleMs: 60 });
   await r.init();
-  assert.equal(receiver().starts, 1);
+  const first = receivers[0];
   const log = opts().logger;
   // yt-cast-receiver reports it like this, once per client (YouTube, YouTube Music).
   log.error('[yt-cast-receiver] (YouTube) RPC connection terminated due to error:', new Error('bad response'));
   log.error('[yt-cast-receiver] (YouTube Music) RPC connection terminated due to error:', new Error('bad response'));
   await new Promise((res) => setTimeout(res, 30));
-  assert.equal(receiver().stops, 0, 'not while the errors are still coming');
+  assert.equal(first.stops, 0, 'not while the errors are still coming');
   await new Promise((res) => setTimeout(res, 150));
-  assert.equal(receiver().stops, 1);
-  assert.equal(receiver().starts, 2);
-  assert.equal(receiver().status, 'running');
+  assert.equal(first.stops, 1, 'the old one stopped');
+  assert.equal(receivers.length, 2, 'a new one, not the old one started again');
+  assert.equal(first.starts, 1);
+  assert.equal(receivers[1].status, 'running');
+  assert.equal(first.listenerCount('terminate'), 0, 'the old one can no longer reach the device manager');
   await new Promise((res) => setTimeout(res, 100));
-  assert.equal(receiver().starts, 2, 'only once');
+  assert.equal(receivers.length, 2, 'only once');
 
-  log.error('[yt-cast-receiver] some other error');
-  log.error('[yt-cast-receiver] (YouTube) RPC connection terminated due to error:', new Error('again'));
+  opts().logger.error('[yt-cast-receiver] (YouTube) RPC connection terminated due to error:', new Error('again'));
   await r.destroy();
   await new Promise((res) => setTimeout(res, 150));
-  assert.equal(receiver().starts, 2, 'not after the device is gone');
+  assert.equal(receivers.length, 2, 'not after the device is gone');
 });
 
 test('a broken YouTube connection never restarts the receiver mid-track', async (t) => {
   const fake = await startFakeRenderer();
   t.after(() => fake.server.close());
-  const { r, opts, receiver } = setup(fake, { receiverCheckMs: 20, receiverSettleMs: 20 });
+  const { r, opts, receiver, receivers } = setup(fake, { receiverCheckMs: 20, receiverSettleMs: 20 });
   await r.init();
   r.setLogger(new Logger('none'));
   await r.play({ id: 'dQw4w9WgXcQ', client: { key: 'YT' } }, 0);
@@ -1026,7 +1028,7 @@ test('a broken YouTube connection never restarts the receiver mid-track', async 
   assert.equal(receiver().stops, 0, 'the music goes on');
   await r.stop();
   await new Promise((res) => setTimeout(res, 150));
-  assert.equal(receiver().stops, 1, 'restarted once it stopped');
+  assert.equal(receivers.length, 2, 'replaced once it stopped');
   await r.destroy();
 });
 
@@ -1049,5 +1051,33 @@ test('when the renderer starts late (a Yamaha waking up), the app gets the real 
   // It started: the app is told where it really is.
   fake.state.relTime = '0:00:07';
   await until(() => sent.at(-1).position === 7);
+  await r.destroy();
+});
+
+test('an app that finds us but never connects gets a new cast receiver, then a restarted speaker', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const terminated = [];
+  const { r, opts, receivers } = setup(fake, { senderConnectTimeoutMs: 80 }, undefined, { onTerminate: (e) => terminated.push(e.message) });
+  await r.init();
+  const dial = () => opts().logger.info('[yt-cast-receiver] Connecting sender through DIAL...');
+
+  // Works: the sender connects in time.
+  dial();
+  receivers[0].emit('senderConnect', { name: 'Phone', user: { name: 'Sándor' } });
+  await wait(150);
+  assert.equal(receivers.length, 1);
+
+  // The session is broken: DIAL answers, nobody connects.
+  dial();
+  await wait(150);
+  assert.equal(receivers.length, 2, 'replaced');
+  assert.equal(receivers[0].stops, 1);
+
+  // Still nobody: the device manager starts the speaker afresh.
+  dial();
+  await wait(150);
+  assert.equal(receivers.length, 2);
+  assert.deepEqual(terminated, ['Apps could not connect, even after a new cast receiver']);
   await r.destroy();
 });

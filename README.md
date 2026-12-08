@@ -216,7 +216,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 
 **Music stops, the YouTube app takes over playback, and the status page doesn't answer for a while.**
 - That's the server standing still: a paused or saved VM, a host going to sleep, or a machine out of memory. The log then says `This process stood still for ...` or `The clock jumped forward ...`. Check the host's power settings and the VM's (no automatic checkpoints or "save" on host events, fixed memory).
-- YouTube drops the cast session meanwhile. Tube2U[PnP] then restarts that speaker's cast receiver once nothing plays, so the next cast starts cleanly. Until then the YouTube app may not follow playback (0:00, play button); casting again after the restart fixes it.
+- YouTube drops the cast session meanwhile. Tube2U[PnP] then replaces that speaker's cast receiver once nothing plays, so the next cast starts cleanly. If an app still finds the speaker but only spins when connecting, the receiver is replaced 20 s later. Tap the speaker again then, and it connects. Until then the YouTube app may not follow playback (0:00, play button); casting again after the restart fixes it.
 
 **Seeking.** With `direct`, `mp4` and `flac` the renderer seeks natively. With `adts` and `mp3`, Tube2U[PnP] restarts the stream from the new position, so a seek takes a second or two longer.
 
