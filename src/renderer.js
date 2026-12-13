@@ -11,6 +11,7 @@ import { fmt as fmtSec } from './sponsorblock.js';
 import { stats } from './stats.js';
 import { YamahaExtendedControl } from './yamaha.js';
 import { QueuePlaylistRequestHandler } from './playlistHandler.js';
+import { experimentOn } from './ytcrPatch.js';
 
 // A next track that can't be prepared (unavailable, age-restricted, 403s) is retried
 // after this long, doubling per failure - not on every poll.
@@ -225,7 +226,8 @@ export class Renderer extends Player {
       },
       dataStore: this.#store,
       // Next/previous from the list the app sent, not from YouTube (see playlistHandler.js).
-      app: { playlistRequestHandler: this.createPlaylistHandler() },
+      // YTCR_EXPERIMENTS=lbapp: bind as YouTube's own TV app (see ytcrPatch.js).
+      app: { playlistRequestHandler: this.createPlaylistHandler(), ...(experimentOn('lbapp') ? { screenApp: 'lb-v4' } : {}) },
       logger: this.#receiverLogger(this.baseLog.child(`[ytcr ${desc.friendlyName}]`)),
       logLevel: this.cfg.logLevel,
     });

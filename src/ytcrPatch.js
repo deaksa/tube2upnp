@@ -28,6 +28,10 @@
 //       system DIAL server, as the TV's does;
 //    9. "tvhello": getSubtitlesTrack (sent by the app on connecting) is answered, together
 //       with onPlaylistModeChanged (shuffle and loop off), as the TV announces them.
+//    "lbapp" needs no patch: the receiver binds to the lounge as app "lb-v4", the name YouTube's
+//    own TV app uses, instead of the library's "ytcr" (Renderer passes it as screenApp). In
+//    the TV's lounge every device carries a receiverIdentityMatchStatus, IS_RECEIVER for the
+//    TV, so YouTube may now tell a recognised TV app from an unknown screen.
 //
 // Run as `node src/ytcrPatch.js` by `npm install`/`npm ci` (postinstall) and in the Docker
 // build; index.js checks at start that it was. Idempotent. If the library changed so that a
@@ -148,8 +152,13 @@ export const PATCHES = [
   },
 ].map((p) => ({ ...p, add: p.add && ((m) => p.add(m).replaceAll('EXP(', EXP)), replace: p.replace && ((m) => p.replace(m).replaceAll('EXP(', EXP)) }));
 
-/** The experiments YTCR_EXPERIMENTS can switch on (see 7-9 above). */
-export const EXPERIMENTS = ['ytsession', 'dialfull', 'tvhello'];
+/** The experiments YTCR_EXPERIMENTS can switch on (see 7-9 and lbapp above). */
+export const EXPERIMENTS = ['ytsession', 'dialfull', 'tvhello', 'lbapp'];
+
+/** Is this YTCR_EXPERIMENTS experiment switched on? */
+export function experimentOn(name, env = process.env) {
+  return (env.YTCR_EXPERIMENTS ?? '').split(',').map((e) => e.trim()).includes(name);
+}
 
 /** Session.end()'s marker (the first patch), kept for callers that check only that one. */
 export const MARKER = PATCHES[0].marker;
