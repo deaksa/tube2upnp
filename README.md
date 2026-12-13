@@ -149,6 +149,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 | Variable | Default | Purpose |
 |---|---|---|
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. Debug logging can also be switched on from the status page's Logs view until the next restart. |
+| `YTCR_EXPERIMENTS` | (none) | Troubleshooting only. Comma-separated changes to how the cast receiver talks to YouTube apps, to find out what the YouTube Music app needs to follow playback again (it stopped in December 2026): `ytsession` (YouTube Music joins the YouTube screen, as on a TV), `dialfull` (the screen describes itself as a TV's DIAL server), `tvhello` (answer the app's subtitles query and announce shuffle/loop as off). Takes effect on restart. |
 | `ADVERTISE_IP` | auto | IP that renderers and phones use to reach us. By default it's auto-detected per renderer from the routing table. Setting it also pins DIAL to that address. |
 | `RECEIVER_BASE_PORT` | `3000` | First DIAL port. Each speaker gets its own port and keeps it across restarts (remembered in `DATA_DIR/devices.json`). A removed speaker's port is reused. |
 | `MEDIA_PORT` | `8000` | Streaming port |

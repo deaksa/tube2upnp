@@ -6,7 +6,7 @@ import { Logger } from './logger.js';
 import { Ssdp, udnFromUsn, maxAge } from './ssdp.js';
 import { Resolver, scheduleYtdlpUpdates, ytdlpVersion } from './resolver.js';
 import { watchPauses } from './pauseWatch.js';
-import { isPatched } from './ytcrPatch.js';
+import { isPatched, EXPERIMENTS } from './ytcrPatch.js';
 import { buildInfo } from './buildInfo.js';
 import { stats } from './stats.js';
 import { Settings } from './settings.js';
@@ -73,6 +73,12 @@ async function checkTools() {
   if (isPatched() === false) {
     log.warn('yt-cast-receiver is not patched (npm ran with --ignore-scripts?): a replaced cast receiver can come'
       + ' back and break the next one. Run "node src/ytcrPatch.js" in the app folder.');
+  }
+  const experiments = (process.env.YTCR_EXPERIMENTS ?? '').split(',').map((e) => e.trim()).filter(Boolean);
+  if (experiments.length) {
+    const unknown = experiments.filter((e) => !EXPERIMENTS.includes(e));
+    log.info(`yt-cast-receiver experiments on: ${experiments.join(', ')}`
+      + (unknown.length ? ` (unknown, ignored: ${unknown.join(', ')}; known: ${EXPERIMENTS.join(', ')})` : ''));
   }
   stats.info.ytdlp = await ytdlpVersion(config);
   if (stats.info.ytdlp) log.info(`yt-dlp ${stats.info.ytdlp}`);
