@@ -14,7 +14,6 @@ services:
       - tube2upnp-data:/data
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      YTCR_EXPERIMENTS: ${YTCR_EXPERIMENTS:-}   # e.g. lbapp,ytsession,dialfull,tvhello (YouTube Music tests)
       OUTPUT_FORMAT: ${OUTPUT_FORMAT:-auto}   # auto | direct | mp4 | adts | flac | mp3
       CACHE_MB: ${CACHE_MB:-512}              # disk cache for mp4 downloads/remuxes
       MP3_BITRATE: ${MP3_BITRATE:-192k}
