@@ -136,6 +136,8 @@ npm ci --omit=dev
 npm start
 ```
 
+`npm ci` also applies a small fix to the yt-cast-receiver library (`src/ytcrPatch.js`, run as `postinstall`). With `--ignore-scripts`, run `node src/ytcrPatch.js` yourself. The log warns at start if it's missing.
+
 yt-dlp needs a JavaScript runtime to solve YouTube's challenges. Tube2U[PnP] passes `--js-runtimes node` by default, so the Node you already have is enough.
 
 **Firewall:** allow UDP 1900 inbound (SSDP). Also allow TCP 3000 and up (one port per renderer, for DIAL), TCP 8000 (media) and TCP 8080 (status page).
@@ -146,7 +148,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug` |
+| `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. Debug logging can also be switched on from the status page's Logs view until the next restart. |
 | `ADVERTISE_IP` | auto | IP that renderers and phones use to reach us. By default it's auto-detected per renderer from the routing table. Setting it also pins DIAL to that address. |
 | `RECEIVER_BASE_PORT` | `3000` | First DIAL port. Each speaker gets its own port and keeps it across restarts (remembered in `DATA_DIR/devices.json`). A removed speaker's port is reused. |
 | `MEDIA_PORT` | `8000` | Streaming port |
@@ -194,7 +196,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 - As a workaround, use **Link with TV code**. Tap "TV code" on the status page, then in the YouTube app go to Settings → Watch on TV → Link with TV code. This uses YouTube's servers instead of local discovery.
 
 **It casts, but nothing plays.**
-- Run with `LOG_LEVEL=debug`. You'll see whether the renderer ever requests `/stream/...`.
+- Switch on debug logging (Logs view → **Log debug lines now**, or `LOG_LEVEL=debug`). You'll see whether the renderer ever requests `/stream/...`.
 - If it never connects, set `ADVERTISE_IP` to the LAN address and check the firewall on `MEDIA_PORT`.
 - With `OUTPUT_FORMAT=auto`, a renderer that doesn't start is tried with the next format, and the winner is remembered. To find the right one by hand, set `OUTPUT_FORMAT` to `mp4`, then `adts`, then `flac`, then `mp3`, and keep the first that plays.
 
@@ -205,12 +207,18 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
   - Update yt-dlp first. This happens automatically by default.
   - Next, add a PO-token provider: YouTube increasingly requires these tokens for downloads. yt-dlp's wiki has a PO Token Guide; the usual setup is the `bgutil-ytdlp-pot-provider` plugin plus its small companion container.
   - If the server's IP is flagged, pass browser cookies with `YTDLP_EXTRA_ARGS="--cookies /data/cookies.txt"`.
+- **Expired cookies:** YouTube invalidates ("rotates") exported cookies once the same login is used in a browser again. Tube2U[PnP] notices it during lookups and shows a banner on the status page. Hide the banner with ×, and a small reminder stays next to the version until the cookies work again. The same happens when YouTube's bot check makes lookups fail. **Stats for nerds → YouTube account** shows:
+  - whether the cookies sign in, and whether Premium was confirmed;
+  - what the cookie file holds: the number of cookies and when the sign-in cookies expire, never their values;
+  - the steps to export new cookies.
+
+  Copy the new file over the old one; no restart needed.
 - **Premium quality:** cookies from a YouTube Premium account also unlock YouTube's 256 kbps AAC (format 141), which the default `YTDLP_FORMAT` picks by itself. The status page then shows "AAC 258 kbps · high quality". Tracks already in the cache keep the quality they were downloaded with, so use **Clear cache** after setting up cookies.
 - A track that yt-dlp can't get at all (it needs a sign-in, or it's removed or region-locked) is skipped, and the queue goes on with the next one, as in the YouTube apps. After 5 such tracks in a row, playback stops, and the log tells you to check yt-dlp. A speaker that refuses to play (for example in standby) is never skipped through.
 
 **Music stops, the YouTube app takes over playback, and the status page doesn't answer for a while.**
 - That's the server standing still: a paused or saved VM, a host going to sleep, or a machine out of memory. The log then says `This process stood still for ...` or `The clock jumped forward ...`. Check the host's power settings and the VM's (no automatic checkpoints or "save" on host events, fixed memory).
-- YouTube drops the cast session meanwhile. Tube2U[PnP] then restarts that speaker's cast receiver once nothing plays, so the next cast starts cleanly. Until then the YouTube app may not follow playback (0:00, play button); casting again after the restart fixes it.
+- YouTube drops the cast session meanwhile. Tube2U[PnP] then replaces that speaker's cast receiver once nothing plays, so the next cast starts cleanly. If an app still finds the speaker but only spins when connecting, the receiver is replaced 20 s later. Tap the speaker again then, and it connects. Until then the YouTube app may not follow playback (0:00, play button); casting again after the restart fixes it.
 
 **Seeking.** With `direct`, `mp4` and `flac` the renderer seeks natively. With `adts` and `mp3`, Tube2U[PnP] restarts the stream from the new position, so a seek takes a second or two longer.
 

@@ -6,11 +6,14 @@ import { Logger } from './logger.js';
 import { Ssdp, udnFromUsn, maxAge } from './ssdp.js';
 import { Resolver, scheduleYtdlpUpdates, ytdlpVersion } from './resolver.js';
 import { watchPauses } from './pauseWatch.js';
+import { isPatched } from './ytcrPatch.js';
+import { buildInfo } from './buildInfo.js';
 import { stats } from './stats.js';
 import { Settings } from './settings.js';
 import { SponsorBlock, CATEGORIES } from './sponsorblock.js';
 import { History } from './history.js';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { MediaServer } from './mediaServer.js';
 import { Renderer } from './renderer.js';
 import { DeviceManager } from './devices.js';
@@ -64,6 +67,13 @@ function onByebye(headers) {
 
 async function checkTools() {
   stats.info.version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
+  stats.info.build = buildInfo(fileURLToPath(new URL('..', import.meta.url)));
+  const b = stats.info.build;
+  log.info(`Tube2U[PnP] ${stats.info.version}${b ? ` (${b.commit}${b.ref ? ` on ${b.ref}` : ''})` : ''}`);
+  if (isPatched() === false) {
+    log.warn('yt-cast-receiver is not patched (npm ran with --ignore-scripts?): a replaced cast receiver can come'
+      + ' back and break the next one. Run "node src/ytcrPatch.js" in the app folder.');
+  }
   stats.info.ytdlp = await ytdlpVersion(config);
   if (stats.info.ytdlp) log.info(`yt-dlp ${stats.info.ytdlp}`);
   else {
@@ -110,7 +120,7 @@ async function main() {
   await mediaServer.start();
   const search = () => ssdp.search(RENDERER_ST, 3);
   if (config.statusPort) {
-    startStatusServer(config, { devices, mediaServer, settings, history, rediscover: search }, log.child('[status]'));
+    startStatusServer(config, { devices, mediaServer, settings, history, rediscover: search, account: resolver.account }, log.child('[status]'));
   }
 
   ssdp.on('alive', onAlive);

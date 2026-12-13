@@ -51,7 +51,7 @@ async function start(t, cfg = {}) {
   const settings = await new Settings(conf, new Logger('none')).load();
   const history = cfg.history === false ? null : await new History(conf, new Logger('none')).load();
   const server = startStatusServer(conf,
-    { devices: fakeDevices(r), settings, history, rediscover: () => r.calls.push(['rediscover']),
+    { devices: fakeDevices(r), settings, history, rediscover: () => r.calls.push(['rediscover']), account: cfg.account,
       mediaServer: { cacheInfo: async () => ({ files: 0, bytes: 0, limitBytes: 1 }) } },
     new Logger('none'));
   await new Promise((res) => server.once('listening', res));
@@ -249,4 +249,38 @@ test('playback controls go to the renderer, behind the CSRF check', async (t) =>
   assert.equal((await post(base + '/api/renderers/r1/control', null, csrf)).status, 400, 'no body: no action');
   assert.equal((await post(base + '/api/renderers/r2/control', { action: 'next' }, csrf)).status, 404, 'offline');
   assert.deepEqual(r.calls.filter((c) => c[0] === 'control'), [['control', 'volume', 40]]);
+});
+
+test('every page gets the YouTube account alert; Stats gets the details', async (t) => {
+  const account = {
+    status: () => ({ alert: 'expired', alertSince: 5, cookies: 'expired', cookieFile: '/data/cookies.txt' }),
+    details: async () => ({ alert: 'expired', cookies: 'expired', file: { count: 3, signedIn: false } }),
+  };
+  const { base } = await start(t, { account });
+  const status = await (await fetch(base + '/api/status')).json();
+  assert.equal(status.app.youtube.alert, 'expired');
+  const stats = await (await fetch(base + '/api/stats')).json();
+  assert.equal(stats.youtube.file.count, 3);
+  const { base: plain } = await start(t);
+  assert.equal((await (await fetch(plain + '/api/status')).json()).app.youtube, null, 'none without an account');
+});
+
+test('debug logging can be switched on from the page until a restart, for every logger', async (t) => {
+  const { setLogLevelOverride } = await import('../src/logger.js');
+  t.after(() => setLogLevelOverride(null));
+  const { base } = await start(t, { logLevel: 'info' });
+  assert.deepEqual(await (await fetch(base + '/api/loglevel')).json(), { level: 'info', configured: 'info', override: null });
+  assert.equal((await post(base + '/api/loglevel', { level: 'debug' })).status, 403, 'CSRF header required');
+  assert.equal((await post(base + '/api/loglevel', { level: 'loud' }, { 'X-Tube2upnp': '1' })).status, 400);
+  const on = await post(base + '/api/loglevel', { level: 'debug' }, { 'X-Tube2upnp': '1' });
+  assert.deepEqual(await on.json(), { level: 'debug', configured: 'info', override: 'debug' });
+
+  const quietChild = new Logger('info', '[x]').child('[ytcr]'); // its own level says info
+  quietChild.setLevel('info'); // as yt-cast-receiver does at start
+  const before = recentLogs().length;
+  quietChild.debug('a debug line');
+  assert.equal(recentLogs().length, before + 1, 'debug lines get through now');
+  await post(base + '/api/loglevel', { level: null }, { 'X-Tube2upnp': '1' });
+  quietChild.debug('another one');
+  assert.equal(recentLogs().length, before + 1, 'back to info: no more debug lines');
 });

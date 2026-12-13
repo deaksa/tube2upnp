@@ -39,8 +39,9 @@ class Worker {
   retire = false;
   served = 0;
 
-  constructor(python, log) {
+  constructor(python, log, onAccount) {
     this.log = log;
+    this.onAccount = onAccount;
     // fd 3 carries the replies; yt-dlp's own output stays on stdout/stderr.
     this.proc = spawn(python, [SCRIPT], { stdio: ['pipe', 'ignore', 'pipe', 'pipe'] });
     this.proc.stdio[3].setEncoding('utf8');
@@ -84,6 +85,9 @@ class Worker {
   #reply(line) {
     let r;
     try { r = JSON.parse(line); } catch { return; }
+    if (r.account) {
+      try { this.onAccount?.(r.account); } catch { /* the status page's problem, not the lookup's */ }
+    }
     const p = this.#pending;
     this.#pending = null;
     if (!p) return;
@@ -114,8 +118,11 @@ export class YtdlpWorkers {
   /**
    * @param {object} config - ytdlpPath, ytdlpPython?, ytdlpWorkers? (pool size, default 2)
    * @param {object} logger
+   * @param {object} [opts]
+   * @param {(account: {authCookies, premium, rotated}) => void} [opts.onAccount] - what each lookup showed
    */
-  constructor(config, logger) {
+  constructor(config, logger, opts = {}) {
+    this.onAccount = opts.onAccount;
     this.python = pythonFor(config);
     this.size = Math.max(1, config.ytdlpWorkers ?? 2);
     this.log = logger;
@@ -191,7 +198,7 @@ export class YtdlpWorkers {
   }
 
   #spawn() {
-    const w = new Worker(this.python, this.log);
+    const w = new Worker(this.python, this.log, this.onAccount);
     this.#workers.push(w);
     w.proc.on('close', () => { if (!w.reserved) this.#drop(w); });
     return w;

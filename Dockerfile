@@ -2,7 +2,15 @@
 FROM node:24-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+COPY src/ytcrPatch.js ./src/
+# Scripts off for the dependencies; our own patch of yt-cast-receiver runs explicitly.
+RUN npm ci --omit=dev --ignore-scripts && node src/ytcrPatch.js && npm cache clean --force
+
+# The commit this image is built from, for the status page. Of .git only HEAD and the refs
+# are in the build context (see .dockerignore); without .git, build-info.json says nothing.
+FROM node:24-alpine AS buildinfo
+COPY . /ctx
+RUN mkdir /b && node /ctx/src/buildInfo.js /ctx > /b/build-info.json
 
 FROM node:24-alpine
 # ffmpeg: optional MP3 transcoding for picky renderers. tini: reaps ffmpeg children, forwards signals.
@@ -15,6 +23,7 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
+COPY --from=buildinfo /b/build-info.json ./
 COPY LICENSE.md ./
 RUN mkdir -p /data && chown node:node /data
 
