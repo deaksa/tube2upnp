@@ -107,7 +107,7 @@ test('yt-cast-receiver: YTCR_EXPERIMENTS switches the experiments on, one by one
   assert.equal(pick('dialfull', 'cl', music), 'm');
   assert.equal(pick('dialfull, ytsession', 'cl', music), 'cl', 'the YouTube session, as a TV');
   assert.equal(pick('ytsession', 'm', { theme: 'm' }), 'm', 'theme=m stays YouTube Music');
-  assert.deepEqual(EXPERIMENTS, ['ytsession', 'dialfull', 'tvhello', 'lbapp']);
+  assert.deepEqual(EXPERIMENTS, ['ytsession', 'dialfull', 'tvhello', 'lbapp', 'tvstate', 'clientver', 'mdx3']);
 });
 
 test('yt-cast-receiver: nowPlaying carries what a TV sends, and getPartyGamesMode is answered', async () => {
@@ -121,4 +121,33 @@ test('yt-cast-receiver: nowPlaying carries what a TV sends, and getPartyGamesMod
   assert.deepEqual(new Message.NowPlaying(1, null).payload, {}, 'nothing playing: an empty nowPlaying, as before');
   const app = readFileSync(libFile(['lib', 'app', 'YouTubeApp.js']), 'utf8');
   assert.match(app, /case 'getPartyGamesMode':[^\n]*\{\n\s+sendMessages\.push\(new Message\(AID, 'onPartyGamesModeChanged', \{ isActive: false \}\)\);/);
+});
+
+test('yt-cast-receiver: tvstate, clientver and mdx3 change only what they name, and only when on', async () => {
+  const { default: Message } = await import(libFile(['lib', 'app', 'Message.js']));
+  const { default: BindParams } = await import(libFile(['lib', 'app', 'BindParams.js']));
+  const state = (status) => ({ status, position: 5, duration: 100, cpn: 'c', queue: { videoIds: ['a', 'b', 'c'], current: { id: 'b', context: {} } } });
+  const bind = (theme) => new BindParams({ theme, deviceId: 'd', screenName: 'n', screenApp: 'ytcr', brand: 'b', model: 'm' });
+  const saved = process.env.YTCR_EXPERIMENTS;
+  try {
+    delete process.env.YTCR_EXPERIMENTS;
+    assert.equal(new Message.OnStateChange(1, state(1)).payload.playabilityStatus, undefined);
+    assert.equal(new Message.NowPlaying(1, state(1)).payload.mdxExpandedReceiverVideoIdList, 'b');
+    assert.equal(bind('m').mdxVersion, 2);
+    assert.equal(bind('m').deviceInfo.clientVersion, undefined);
+
+    process.env.YTCR_EXPERIMENTS = 'tvstate,clientver,mdx3';
+    assert.equal(new Message.OnStateChange(1, state(1)).payload.playabilityStatus, 'OK');
+    assert.equal(new Message.OnStateChange(1, state(2)).payload.playabilityStatus, 'OK');
+    assert.equal(new Message.OnStateChange(1, state(3)).payload.playabilityStatus, undefined, 'not while loading, as the TV');
+    assert.equal(new Message.NowPlaying(1, state(1)).payload.mdxExpandedReceiverVideoIdList, 'a,b,c');
+    assert.deepEqual(new Message.NowPlaying(1, null).payload, {});
+    assert.equal(bind('m').mdxVersion, 3);
+    assert.equal(bind('m').deviceInfo.clientVersion, '7.20261209.18.00.MUSIC');
+    assert.equal(bind('cl').deviceInfo.clientVersion, undefined, 'only the YouTube Music screen');
+  } finally {
+    if (saved === undefined) delete process.env.YTCR_EXPERIMENTS; else process.env.YTCR_EXPERIMENTS = saved;
+  }
+  const app = readFileSync(libFile(['lib', 'app', 'YouTubeApp.js']), 'utf8');
+  assert.match(app, /if \(\(process\.env\.YTCR_EXPERIMENTS[^\n]*includes\('tvstate'\) && nowPlayingChanged[^\n]*'onAudioTrackChanged'[^\n]*'onVideoQualityChanged'/);
 });

@@ -32,6 +32,16 @@
 //    own TV app uses, instead of the library's "ytcr" (Renderer passes it as screenApp). In
 //    the TV's lounge every device carries a receiverIdentityMatchStatus, IS_RECEIVER for the
 //    TV, so YouTube may now tell a recognised TV app from an unknown screen.
+// 10. Recording what YouTube Music in a browser receives showed that YouTube does pass our
+//    state on to it (it still shows nothing and offers no controls), so what's left is how
+//    our screen and messages differ from the TV's:
+//    "tvstate": onStateChange carries playabilityStatus=OK while playing or paused, nowPlaying's
+//    mdxExpandedReceiverVideoIdList lists the whole queue, and each new track is announced with
+//    onAudioTrackChanged and onVideoQualityChanged, as the TV does;
+//    "clientver": the YouTube Music screen's deviceInfo carries a clientVersion like the TV's in
+//    Music mode (7.20261209.18.00.MUSIC, a build from 9 December, when this started; ours had
+//    none);
+//    "mdx3": the screen binds with mdxVersion 3, as the browser does (the library uses 2).
 //
 // Run as `node src/ytcrPatch.js` by `npm install`/`npm ci` (postinstall) and in the Docker
 // build; index.js checks at start that it was. Idempotent. If the library changed so that a
@@ -150,10 +160,64 @@ export const PATCHES = [
         }
 ` + '        default:\n            __classPrivateFieldGet(this, _YouTubeApp_logger, "f").debug(`[yt-cast-receiver] (AID: ${AID}) (${client.name}) Not handled: ',
   },
+  {
+    name: 'YTCR_EXPERIMENTS=tvstate: onStateChange carries playabilityStatus, as a TV sends it',
+    file: ['lib', 'app', 'Message.js'],
+    marker: '/* tube2upnp: experiment tvstate (onStateChange) */',
+    requires: 'class OnStateChange extends Message',
+    anchor: `            super(AID, 'onStateChange', payload);
+`,
+    replace: (marker) => `            ${marker} if (EXP('tvstate') && (playerState?.status === PLAYER_STATUSES.PLAYING || playerState?.status === PLAYER_STATUSES.PAUSED)) payload.playabilityStatus = 'OK';
+            super(AID, 'onStateChange', payload);
+`,
+  },
+  {
+    name: 'YTCR_EXPERIMENTS=tvstate: nowPlaying lists the whole queue, as a TV does',
+    file: ['lib', 'app', 'Message.js'],
+    marker: '/* tube2upnp: experiment tvstate (nowPlaying) */',
+    requires: 'class NowPlaying extends Message',
+    anchor: `            super(AID, 'nowPlaying', payload);
+`,
+    replace: (marker) => `            ${marker} if (EXP('tvstate') && playerState?.queue.current && playerState.queue.videoIds?.length) payload.mdxExpandedReceiverVideoIdList = playerState.queue.videoIds.join(',');
+            super(AID, 'nowPlaying', payload);
+`,
+  },
+  {
+    name: 'YTCR_EXPERIMENTS=tvstate: a new track is announced with its audio track and quality',
+    file: ['lib', 'app', 'YouTubeApp.js'],
+    marker: '/* tube2upnp: experiment tvstate (track) */',
+    requires: '_YouTubeApp_handlePlayerStateEvent = function',
+    anchor: `    if (autoplayChanged) {
+`,
+    replace: (marker) => `    ${marker} if (EXP('tvstate') && nowPlayingChanged && current.queue.current?.id) messages.push(new Message(AID, 'onAudioTrackChanged', { audioTrackId: 'und', videoId: current.queue.current.id }), new Message(AID, 'onVideoQualityChanged', { availableQualityLevels: '[0]', videoId: current.queue.current.id, qualityLevel: '0' }));
+    if (autoplayChanged) {
+`,
+  },
+  {
+    name: 'YTCR_EXPERIMENTS=clientver: the YouTube Music screen gives the client version of a TV in Music mode',
+    file: ['lib', 'app', 'BindParams.js'],
+    marker: '/* tube2upnp: experiment clientver */',
+    requires: 'class BindParams',
+    anchor: `            model: options.model
+        };
+`,
+    add: (marker) => `        ${marker} if (EXP('clientver') && this.theme === 'm') this.deviceInfo.clientVersion = '7.20261209.18.00.MUSIC';
+`,
+  },
+  {
+    name: 'YTCR_EXPERIMENTS=mdx3: the screen binds with mdxVersion 3',
+    file: ['lib', 'app', 'BindParams.js'],
+    marker: '/* tube2upnp: experiment mdx3 */',
+    requires: 'class BindParams',
+    anchor: `        this.mdxVersion = 2;
+`,
+    replace: (marker) => `        this.mdxVersion = 2; ${marker} if (EXP('mdx3')) this.mdxVersion = 3;
+`,
+  },
 ].map((p) => ({ ...p, add: p.add && ((m) => p.add(m).replaceAll('EXP(', EXP)), replace: p.replace && ((m) => p.replace(m).replaceAll('EXP(', EXP)) }));
 
-/** The experiments YTCR_EXPERIMENTS can switch on (see 7-9 and lbapp above). */
-export const EXPERIMENTS = ['ytsession', 'dialfull', 'tvhello', 'lbapp'];
+/** The experiments YTCR_EXPERIMENTS can switch on (see 7-10 and lbapp above). */
+export const EXPERIMENTS = ['ytsession', 'dialfull', 'tvhello', 'lbapp', 'tvstate', 'clientver', 'mdx3'];
 
 /** Is this YTCR_EXPERIMENTS experiment switched on? */
 export function experimentOn(name, env = process.env) {
