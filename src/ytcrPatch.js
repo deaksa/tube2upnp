@@ -20,6 +20,13 @@
 //    5. it answers getPartyGamesMode (onPartyGamesModeChanged isActive=false), which the
 //       library leaves unanswered;
 //    6. its screen capabilities include "mus".
+// 7-12. A screen id with a secret. YouTube's own TV client (youtube.com/tv, December 2026) asks
+//    generate_screen_id for one (enable_screen_id_secret_generation=true; the answer is JSON
+//    with screenId and screenIdSecret) and sends screenIdSecret with
+//    enforce_screen_id_secret_validation=true in every lounge bind and pairing request. A
+//    signed-out one of those works with YouTube Music, ours (a plain screen id) doesn't. The
+//    secret is stored with the screen id (mdxContext); a stored screen id without one is
+//    replaced by a new one, which apps see as a new screen with the same name.
 //    Tried as well and taken out again, because the app didn't follow playback with any of
 //    them: keeping topic=music in the YouTube session, a TV's DIAL deviceInfo, answering
 //    getSubtitlesTrack, the TV app's screen name (lb-v4), playabilityStatus in onStateChange,
@@ -107,6 +114,102 @@ export const PATCHES = [
     anchor: `        this.capabilities = 'dsp,mic,dpa,ntb';
 `,
     replace: (marker) => `        ${marker} this.capabilities = 'dsp,mic,dpa,ntb,mus';
+`,
+  },
+  {
+    name: 'screen ids come with a secret (generate_screen_id)',
+    file: ['lib', 'app', 'Session.js'],
+    marker: '/* tube2upnp: screen id with a secret */',
+    requires: '_Session_generateScreenId = async function',
+    anchor: `        response = await fetch(url);
+    }
+    catch (error) {
+        throw new ConnectionError(\`(\${__classPrivateFieldGet(this, _Session_client, "f").name}) Connection error in generating screen Id\`, url, error);
+    }
+    try {
+        const screenId = await response.text();
+`,
+    replace: (marker) => `        ${marker} response = await fetch(\`\${url}?enable_screen_id_secret_generation=true\`);
+    }
+    catch (error) {
+        throw new ConnectionError(\`(\${__classPrivateFieldGet(this, _Session_client, "f").name}) Connection error in generating screen Id\`, url, error);
+    }
+    try {
+        const body = (await response.text()).trim();
+        let screenId = body;
+        if (body.startsWith('{')) {
+            const json = JSON.parse(body);
+            screenId = json.screenId;
+            __classPrivateFieldGet(this, _Session_screen, "f").secret = __classPrivateFieldGet(this, _Session_bindParams, "f").screenIdSecret = json.screenIdSecret;
+        }
+`,
+  },
+  {
+    name: 'a stored screen id is used only with its secret',
+    file: ['lib', 'app', 'Session.js'],
+    marker: '/* tube2upnp: stored screen id with its secret */',
+    requires: 'const storedMdxContext = await',
+    anchor: `            if (storedMdxContext?.screenId) {
+                __classPrivateFieldGet(this, _Session_screen, "f").id = storedMdxContext.screenId;
+`,
+    // A screen id stored before (without a secret) is dropped, so a new one with a secret is made.
+    replace: (marker) => `            ${marker} if (storedMdxContext?.screenId && storedMdxContext.screenIdSecret) {
+                __classPrivateFieldGet(this, _Session_screen, "f").secret = __classPrivateFieldGet(this, _Session_bindParams, "f").screenIdSecret = storedMdxContext.screenIdSecret;
+                __classPrivateFieldGet(this, _Session_screen, "f").id = storedMdxContext.screenId;
+`,
+  },
+  {
+    name: 'the screen id secret is stored with the screen id',
+    file: ['lib', 'app', 'Session.js'],
+    marker: '/* tube2upnp: store the screen id secret */',
+    requires: '_Session_mdxContext_get = function',
+    anchor: `        screenId: __classPrivateFieldGet(this, _Session_screen, "f").id
+    };
+`,
+    replace: (marker) => `        screenId: __classPrivateFieldGet(this, _Session_screen, "f").id,
+        ${marker} screenIdSecret: __classPrivateFieldGet(this, _Session_screen, "f").secret
+    };
+`,
+  },
+  {
+    name: 'register_pairing_code sends the screen id secret',
+    file: ['lib', 'app', 'Session.js'],
+    marker: '/* tube2upnp: register_pairing_code with the secret */',
+    requires: 'URLS.REGISTER_PAIRING_CODE',
+    anchor: `            'device_id': __classPrivateFieldGet(this, _Session_bindParams, "f").id
+        });
+        const url = URLS.REGISTER_PAIRING_CODE;
+`,
+    replace: (marker) => `            'device_id': __classPrivateFieldGet(this, _Session_bindParams, "f").id,
+            ${marker} ...(__classPrivateFieldGet(this, _Session_screen, "f").secret ? { screenIdSecret: __classPrivateFieldGet(this, _Session_screen, "f").secret, enforce_screen_id_secret_validation: 'true' } : {})
+        });
+        const url = URLS.REGISTER_PAIRING_CODE;
+`,
+  },
+  {
+    name: 'get_pairing_code sends the screen id secret',
+    file: ['lib', 'app', 'PairingCodeRequestService.js'],
+    marker: '/* tube2upnp: get_pairing_code with the secret */',
+    requires: 'URLS.GET_PAIRING_CODE',
+    anchor: `        'device_id': __classPrivateFieldGet(this, _PairingCodeRequestService_bindParams, "f").id
+    });
+    const url = URLS.GET_PAIRING_CODE;
+`,
+    replace: (marker) => `        'device_id': __classPrivateFieldGet(this, _PairingCodeRequestService_bindParams, "f").id,
+        ${marker} ...(__classPrivateFieldGet(this, _PairingCodeRequestService_bindParams, "f").screenIdSecret ? { screenIdSecret: __classPrivateFieldGet(this, _PairingCodeRequestService_bindParams, "f").screenIdSecret, screenId: __classPrivateFieldGet(this, _PairingCodeRequestService_screen, "f").id, enforce_screen_id_secret_validation: 'true' } : {})
+    });
+    const url = URLS.GET_PAIRING_CODE;
+`,
+  },
+  {
+    name: 'the lounge bind sends the screen id secret',
+    file: ['lib', 'app', 'BindParams.js'],
+    marker: '/* tube2upnp: bind with the screen id secret */',
+    requires: 'class BindParams',
+    anchor: `            t: this.t
+        };
+`,
+    add: (marker) => `        ${marker} if (this.screenIdSecret) Object.assign(commonParams, { screenIdSecret: this.screenIdSecret, enforce_screen_id_secret_validation: 'true' });
 `,
   },
 ];

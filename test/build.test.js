@@ -101,3 +101,35 @@ test('yt-cast-receiver: nowPlaying carries what a TV sends, and getPartyGamesMod
   const app = readFileSync(libFile(['lib', 'app', 'YouTubeApp.js']), 'utf8');
   assert.match(app, /case 'getPartyGamesMode':[^\n]*\{\n\s+sendMessages\.push\(new Message\(AID, 'onPartyGamesModeChanged', \{ isActive: false \}\)\);/);
 });
+
+test('yt-cast-receiver: the screen gets an id with a secret and sends the secret, as YouTube\'s TV client', async () => {
+  const session = readFileSync(libFile(['lib', 'app', 'Session.js']), 'utf8');
+  assert.match(session, /fetch\(`\$\{url\}\?enable_screen_id_secret_generation=true`\)/);
+  // The answer: JSON with screenId and screenIdSecret, or (as before) a plain screen id.
+  const from = session.indexOf('        const body = (await response.text()).trim();');
+  const to = session.indexOf('        }\n', from) + 10;
+  const parse = new Function('response', '__classPrivateFieldGet', '_Session_screen', '_Session_bindParams',
+    `return (async () => {\n${session.slice(from, to)}        return screenId;\n    })();`);
+  const screen = {}; const bind = {};
+  const get = (_t, field) => (field === 'screen' ? screen : bind);
+  const answer = (text) => ({ text: async () => text });
+  assert.equal(await parse(answer('{"screenId":"abc","screenIdSecret":"s3cr+t="}'), get, 'screen', 'bind'), 'abc');
+  assert.equal(screen.secret, 's3cr+t=');
+  assert.equal(bind.screenIdSecret, 's3cr+t=');
+  assert.equal(await parse(answer('plainid\n'), get, 'screen', 'bind'), 'plainid');
+  // A stored screen id counts only with its secret; the secret is stored with it.
+  assert.match(session, /if \(storedMdxContext\?\.screenId && storedMdxContext\.screenIdSecret\)/);
+  assert.match(session, /screenIdSecret: __classPrivateFieldGet\(this, _Session_screen, "f"\)\.secret\n {4}\};/);
+
+  const { default: BindParams } = await import(libFile(['lib', 'app', 'BindParams.js']));
+  const params = new BindParams({ theme: 'm', deviceId: 'd', screenName: 'n', screenApp: 'ytcr', brand: 'b', model: 'm' });
+  params.loungeIdToken = 'T';
+  assert.doesNotMatch(params.toQueryString('initSession'), /screenIdSecret/, 'no secret, no parameter');
+  params.screenIdSecret = 's3cr+t=';
+  const q = new URLSearchParams(params.toQueryString('initSession'));
+  assert.equal(q.get('screenIdSecret'), 's3cr+t=');
+  assert.equal(q.get('enforce_screen_id_secret_validation'), 'true');
+  Object.assign(params, { SID: 'S', gsessionid: 'g' });
+  assert.equal(new URLSearchParams(params.toQueryString('rpc')).get('screenIdSecret'), 's3cr+t=');
+  assert.equal(new URLSearchParams(params.toQueryString('sendMessage')).get('screenIdSecret'), 's3cr+t=');
+});
