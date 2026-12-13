@@ -1,6 +1,10 @@
 node_modules
 data
 .git
+# ...except what tells which commit is built (Dockerfile: buildinfo)
+!.git/HEAD
+!.git/packed-refs
+!.git/refs
 test
 README.md
 .env

@@ -12,6 +12,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
+    "postinstall": "node src/ytcrPatch.js",
     "test": "node --test 'test/**/*.test.js'",
     "lint": "eslint src test"
   },
