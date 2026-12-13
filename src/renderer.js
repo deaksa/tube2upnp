@@ -10,6 +10,7 @@ import { FORMATS, FALLBACK_CHAIN, FILE_FORMATS, dlnaFeatures, mimeOf } from './f
 import { fmt as fmtSec } from './sponsorblock.js';
 import { stats } from './stats.js';
 import { YamahaExtendedControl } from './yamaha.js';
+import { QueuePlaylistRequestHandler } from './playlistHandler.js';
 
 // A next track that can't be prepared (unavailable, age-restricted, 403s) is retried
 // after this long, doubling per failure - not on every poll.
@@ -93,6 +94,7 @@ export class Renderer extends Player {
     this.history = deps.history ?? null;
     this.media = deps.mediaServer;
     this.createReceiver = deps.createReceiver ?? ((player, opts) => new YouTubeCastReceiver(player, opts));
+    this.createPlaylistHandler = deps.createPlaylistHandler ?? (() => new QueuePlaylistRequestHandler());
     this.onTerminate = deps.onTerminate ?? null;
     this.baseLog = deps.logger;
     this.log = deps.logger.child(`[${address}]`);
@@ -222,6 +224,8 @@ export class Renderer extends Player {
         model: desc.modelName || 'UPnP Renderer',
       },
       dataStore: this.#store,
+      // Next/previous from the list the app sent, not from YouTube (see playlistHandler.js).
+      app: { playlistRequestHandler: this.createPlaylistHandler() },
       logger: this.#receiverLogger(this.baseLog.child(`[ytcr ${desc.friendlyName}]`)),
       logLevel: this.cfg.logLevel,
     });
