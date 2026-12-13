@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { patchSource, sessionFile, isPatched, MARKER } from '../src/ytcrPatch.js';
+import { patchSource, sessionFile, libFile, isPatched, MARKER, PATCHES } from '../src/ytcrPatch.js';
 import { readGit, buildInfo } from '../src/buildInfo.js';
 
 const installed = readFileSync(sessionFile(), 'utf8');
@@ -44,4 +44,22 @@ test('the build is read from .git, loose or packed refs, or from build-info.json
   assert.deepEqual(buildInfo(app), { commit: 'abcdef1', ref: 'development' }, 'the Docker build');
   writeFileSync(path.join(app, 'build-info.json'), '{}'); // built without .git
   assert.equal(buildInfo(app), null);
+});
+
+test('yt-cast-receiver: a cast launched with topic=music goes to the YouTube Music session', () => {
+  const patch = PATCHES[1];
+  const installed = readFileSync(libFile(patch.file), 'utf8');
+  const original = installed.split('\n').filter((l) => !l.includes(patch.marker)).join('\n')
+    .replace('        let theme = (Array.isArray(themeData)', '        const theme = (Array.isArray(themeData)');
+  const { src, status } = patchSource(original, patch);
+  assert.equal(status, 'patched');
+  assert.equal(patchSource(src, patch).status, 'already');
+  // The patched lines, run as launch() runs them.
+  const from = src.indexOf('        let theme =');
+  const lines = src.slice(from, src.indexOf('        const session =', from));
+  const pick = new Function('themeData', 'launchData', lines + 'return theme;');
+  assert.equal(pick('cl', { theme: 'cl', topic: 'music', pairingCode: 'x' }), 'm', 'YouTube Music, December 2026');
+  assert.equal(pick('cl', { theme: 'cl', pairingCode: 'x' }), 'cl', 'the YouTube app');
+  assert.equal(pick('m', { theme: 'm' }), 'm', 'YouTube Music as before');
+  assert.equal(pick(['cl'], { topic: ['music'] }), 'm');
 });
