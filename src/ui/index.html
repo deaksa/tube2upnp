@@ -222,6 +222,7 @@
   }
   .log .l { display: block; }
   .log .t { color: #7d8a86; }
+  .log.notime .t { display: none; }
   .log .lv-warn { color: #ffcf7a; }
   .log .lv-error { color: #ff8a7a; }
   .log .lv-debug { color: #8fa3ad; }
@@ -329,6 +330,7 @@
       <button class="chip" data-level="warn" aria-pressed="true">Warnings</button>
       <button class="chip" data-level="info" aria-pressed="true">Info</button>
       <button class="chip" data-level="debug" aria-pressed="true">Debug</button>
+      <button class="chip" id="logtime" aria-pressed="true">Timestamps</button>
       <input type="search" id="logfilter" placeholder="Filter, e.g. Living Room or yt-dlp" aria-label="Filter log lines">
       <button class="chip" id="follow" aria-pressed="true">Follow</button>
       <button class="chip" id="dllog">Download</button>
@@ -975,10 +977,13 @@ function lineVisible(l) {
   const q = document.getElementById('logfilter').value.trim().toLowerCase();
   return levels[l.level] && (!q || (l.prefix + ' ' + l.text).toLowerCase().includes(q));
 }
+const pad2 = (n) => String(n).padStart(2, '0');
 function lineEl(l) {
   const t = new Date(l.ts);
+  // The day too (12-13 06:11:53.562): the log covers days, and the time alone didn't say which.
   return h('span', { class: 'l lv-' + l.level },
-    h('span', { class: 't' }, t.toLocaleTimeString([], { hour12: false }) + '.' + String(t.getMilliseconds()).padStart(3, '0') + ' '),
+    h('span', { class: 't', title: t.toLocaleString() }, pad2(t.getMonth() + 1) + '-' + pad2(t.getDate()) + ' '
+      + t.toLocaleTimeString([], { hour12: false }) + '.' + String(t.getMilliseconds()).padStart(3, '0') + ' '),
     l.level === 'info' ? '' : l.level.toUpperCase() + ' ',
     h('span', { class: 'p' }, l.prefix.replace('[tube2upnp] ', '').replace('[tube2upnp]', '')), ' ', l.text);
 }
@@ -1035,6 +1040,18 @@ document.getElementById('follow').addEventListener('click', (e) => {
 });
 logEl.addEventListener('wheel', () => { if (logEl.scrollTop + logEl.clientHeight < logEl.scrollHeight - 40 && follow) {
   follow = false; document.getElementById('follow').setAttribute('aria-pressed', 'false'); } }, { passive: true });
+// Timestamps on or off (remembered in this browser); hiding them leaves more room on a phone.
+const timeBtn = document.getElementById('logtime');
+const showTimes = (on) => {
+  logEl.classList.toggle('notime', !on);
+  timeBtn.setAttribute('aria-pressed', String(on));
+};
+try { showTimes(localStorage.getItem('tube2upnp.logTimes') !== 'off'); } catch { /* private mode: shown */ }
+timeBtn.addEventListener('click', () => {
+  const on = timeBtn.getAttribute('aria-pressed') !== 'true';
+  showTimes(on);
+  try { localStorage.setItem('tube2upnp.logTimes', on ? 'on' : 'off'); } catch { /* not remembered */ }
+});
 document.getElementById('dllog').addEventListener('click', () => {
   const text = lines.filter(lineVisible).map((l) => new Date(l.ts).toISOString() + ' ' + l.level.toUpperCase().padEnd(5) + ' ' + l.prefix + ' ' + l.text).join('\n');
   const a = h('a', { href: URL.createObjectURL(new Blob([text], { type: 'text/plain' })), download: 'tube2upnp-' + new Date().toISOString().slice(0, 19).replace(/:/g, '') + '.log' });
