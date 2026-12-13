@@ -264,3 +264,23 @@ test('every page gets the YouTube account alert; Stats gets the details', async 
   const { base: plain } = await start(t);
   assert.equal((await (await fetch(plain + '/api/status')).json()).app.youtube, null, 'none without an account');
 });
+
+test('debug logging can be switched on from the page until a restart, for every logger', async (t) => {
+  const { setLogLevelOverride } = await import('../src/logger.js');
+  t.after(() => setLogLevelOverride(null));
+  const { base } = await start(t, { logLevel: 'info' });
+  assert.deepEqual(await (await fetch(base + '/api/loglevel')).json(), { level: 'info', configured: 'info', override: null });
+  assert.equal((await post(base + '/api/loglevel', { level: 'debug' })).status, 403, 'CSRF header required');
+  assert.equal((await post(base + '/api/loglevel', { level: 'loud' }, { 'X-Tube2upnp': '1' })).status, 400);
+  const on = await post(base + '/api/loglevel', { level: 'debug' }, { 'X-Tube2upnp': '1' });
+  assert.deepEqual(await on.json(), { level: 'debug', configured: 'info', override: 'debug' });
+
+  const quietChild = new Logger('info', '[x]').child('[ytcr]'); // its own level says info
+  quietChild.setLevel('info'); // as yt-cast-receiver does at start
+  const before = recentLogs().length;
+  quietChild.debug('a debug line');
+  assert.equal(recentLogs().length, before + 1, 'debug lines get through now');
+  await post(base + '/api/loglevel', { level: null }, { 'X-Tube2upnp': '1' });
+  quietChild.debug('another one');
+  assert.equal(recentLogs().length, before + 1, 'back to info: no more debug lines');
+});

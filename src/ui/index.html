@@ -284,18 +284,18 @@
   .alert { margin: .75rem clamp(1rem, 4vw, 2.5rem) 0; padding: .75rem 1rem; border-radius: .75rem;
     border: 1px solid var(--led-warn); background: color-mix(in srgb, var(--led-warn) 14%, var(--plate));
     display: grid; grid-template-columns: auto 1fr auto; gap: .75rem; align-items: start; }
-  .alert[hidden], .chip[hidden] { display: none; }
+  .alert[hidden], .alertchip[hidden] { display: none; }
   .alert.err { border-color: var(--led-err); background: color-mix(in srgb, var(--led-err) 14%, var(--plate)); }
   .alert .ic { font-size: 1.2rem; line-height: 1.4; }
   .alert b { display: block; }
   .alert p { margin: .15rem 0 .3rem; font-size: .85rem; color: var(--muted); }
   .alert a { color: inherit; font-size: .85rem; }
   .alert .x { background: none; border: 0; color: var(--muted); font-size: 1.3rem; line-height: 1; cursor: pointer; padding: .1rem .3rem; }
-  .chip { margin-left: .6rem; font-size: .75rem; font-weight: 500; padding: .15rem .55rem; border-radius: 999px;
+  .alertchip { margin-left: .6rem; font-size: .75rem; font-weight: 500; padding: .15rem .55rem; border-radius: 999px;
     vertical-align: middle; border: 1px solid var(--led-warn); color: var(--led-warn); letter-spacing: 0;
     white-space: nowrap; text-decoration: none; }
-  .chip.err { border-color: var(--led-err); color: var(--led-err); }
-  .chip::before { content: ""; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%;
+  .alertchip.err { border-color: var(--led-err); color: var(--led-err); }
+  .alertchip::before { content: ""; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%;
     background: currentColor; margin-right: .35rem; }
   .ledtxt::before { content: ""; display: inline-block; width: .55rem; height: .55rem; border-radius: 50%;
     margin-right: .4rem; background: var(--muted); }
@@ -309,7 +309,7 @@
 </head>
 <body>
 <header>
-  <h1 class="brand">Tube2U<span class="pnp">[PnP]</span><small id="appver"></small><a id="alertchip" class="chip" href="#stats" hidden></a></h1>
+  <h1 class="brand">Tube2U<span class="pnp">[PnP]</span><small id="appver"></small><a id="alertchip" class="alertchip" href="#stats" hidden></a></h1>
   <nav role="tablist" aria-label="Views">
     <button role="tab" aria-selected="true" data-view="speakers">Speakers</button>
     <button role="tab" aria-selected="false" data-view="logs">Logs</button>
@@ -334,7 +334,7 @@
       <button class="chip" id="dllog">Download</button>
     </div>
     <pre class="log" id="log" tabindex="0" aria-label="Log lines"></pre>
-    <p class="hint" id="loghint"></p>
+    <p class="hint"><span id="loghint"></span> <button class="btn link" id="debuglog" hidden></button></p>
   </section>
 
   <section id="history" hidden></section>
@@ -496,7 +496,7 @@ function showAccountAlert(y) {
   chip.hidden = !text || banner;
   if (!text) return;
   const cls = y.alert === 'botcheck' ? ' err' : '';
-  chip.className = 'chip' + cls;
+  chip.className = 'alertchip' + cls;
   chip.textContent = text[2];
   chip.onclick = () => { scrollToAccount = true; };
   box.className = 'alert' + cls;
@@ -542,11 +542,18 @@ function accountPanel(y) {
     y.cookies === 'ok' && y.alert !== 'botcheck' ? null : steps);
 }
 
+/** "v0.6.0 · e74cdd9": the release, and the commit it was built from (hover: the branch). */
+function showVersion(app) {
+  const el = document.getElementById('appver');
+  el.textContent = 'v' + (app.version || '?') + (app.build?.commit ? ' \u00b7 ' + app.build.commit : '');
+  el.title = app.build ? 'Built from ' + app.build.commit + (app.build.ref ? ' on ' + app.build.ref : '') : '';
+}
+
 let lastApp = {};
 async function refreshSpeakers() {
   try {
     const s = await api('/api/status');
-    document.getElementById('appver').textContent = 'v' + (s.app.version || '?');
+    showVersion(s.app);
     showAccountAlert(s.app.youtube);
     speakerData = s.renderers; fetchedAt = performance.now();
     renderSpeakers(s.app);
@@ -980,12 +987,29 @@ function redrawLogs() {
   if (follow) logEl.scrollTop = logEl.scrollHeight;
   updateLogHint();
 }
+let logLevel = null; // { level, configured, override } from /api/loglevel
 function updateLogHint() {
+  const debug = logLevel?.level === 'debug';
   document.getElementById('loghint').textContent = lines.length
-    ? 'The last ' + lines.length + ' lines are kept in memory. Debug lines appear only with LOG_LEVEL=debug.'
+    ? 'The last ' + lines.length + ' lines are kept in memory. ' + (!logLevel ? ''
+      : debug ? (logLevel.override ? 'Debug logging is on until a restart.' : 'Debug logging is on (LOG_LEVEL=debug).')
+        : 'Debug lines are not logged now.')
     : 'Waiting for log lines…';
+  // Debug logging from here (until a restart), e.g. to catch a problem while it is happening.
+  const btn = document.getElementById('debuglog');
+  btn.hidden = !logLevel || (debug && !logLevel.override);
+  btn.textContent = debug ? 'Back to ' + logLevel?.configured : 'Log debug lines now';
 }
+async function loadLogLevel(level) {
+  try {
+    logLevel = await api('/api/loglevel', level === undefined ? {} : { method: 'POST', body: JSON.stringify({ level }) });
+    if (level !== undefined) toast(level === null ? 'Log level back to ' + logLevel.configured : 'Logging debug lines until a restart');
+  } catch (e) { toast(e.message); }
+  updateLogHint();
+}
+document.getElementById('debuglog').onclick = () => loadLogLevel(logLevel?.level === 'debug' ? null : 'debug');
 function openLogs() {
+  loadLogLevel();
   if (es) return redrawLogs();
   const after = lines.length ? lines[lines.length - 1].id : 0;
   es = new EventSource('/api/logs/stream?after=' + after + (token ? '&token=' + encodeURIComponent(token) : ''));
@@ -1037,7 +1061,7 @@ const panel = (title, ...kids) => h('div', { class: 'panel' }, h('h3', {}, title
 async function refreshStats() {
   try {
     const [s, st] = await Promise.all([api('/api/stats'), api('/api/status')]);
-    document.getElementById('appver').textContent = 'v' + (st.app.version || '?');
+    showVersion(st.app);
     showAccountAlert(st.app.youtube);
     const c = s.counters, g = s.gauges, t = s.timers, hist = s.history;
     const res = t.resolve || {}, dlT = t.download || {}, soap = t.soap || {};
@@ -1048,7 +1072,7 @@ async function refreshStats() {
         panel('This box',
           spark('CPU (% of one core)', hist.map((x) => x.cpu), (v) => v + ' %'),
           spark('Memory (RSS)', hist.map((x) => x.rss), fmtBytes),
-          dl([['Uptime', fmtDur(s.uptimeS)], ['Tube2U[PnP]', 'v' + s.info.version], ['Node.js', s.info.node],
+          dl([['Uptime', fmtDur(s.uptimeS)], ['Tube2U[PnP]', 'v' + s.info.version + (s.info.build ? ' (' + s.info.build.commit + (s.info.build.ref ? ' on ' + s.info.build.ref : '') + ')' : '')], ['Node.js', s.info.node],
             ['yt-dlp', s.info.ytdlp || 'not found'], ['ffmpeg', s.info.ffmpeg || 'not found'],
             ['Host', s.info.host], ['System', s.info.platform], ['CPU', s.info.cpus],
             ['Load (1/5/15 min)', s.info.loadavg.join(' / ')], ['Heap used', fmtBytes(s.memory.heapUsed)]])),
@@ -1228,7 +1252,7 @@ async function refreshSettings() {
 document.addEventListener('focusin', (e) => { if (e.target.dataset?.key) sessionStorage.setItem('focus', e.target.dataset.key); });
 
 const loadAppStatus = () => api('/api/status').then((s) => {
-  document.getElementById('appver').textContent = 'v' + (s.app.version || '?');
+  showVersion(s.app);
   showAccountAlert(s.app.youtube);
 }).catch(() => {});
 loadAppStatus();

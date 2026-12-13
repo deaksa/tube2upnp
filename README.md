@@ -136,6 +136,8 @@ npm ci --omit=dev
 npm start
 ```
 
+`npm ci` also applies a small fix to the yt-cast-receiver library (`src/ytcrPatch.js`, run as `postinstall`). With `--ignore-scripts`, run `node src/ytcrPatch.js` yourself. The log warns at start if it's missing.
+
 yt-dlp needs a JavaScript runtime to solve YouTube's challenges. Tube2U[PnP] passes `--js-runtimes node` by default, so the Node you already have is enough.
 
 **Firewall:** allow UDP 1900 inbound (SSDP). Also allow TCP 3000 and up (one port per renderer, for DIAL), TCP 8000 (media) and TCP 8080 (status page).
@@ -146,7 +148,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug` |
+| `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. Debug logging can also be switched on from the status page's Logs view until the next restart. |
 | `ADVERTISE_IP` | auto | IP that renderers and phones use to reach us. By default it's auto-detected per renderer from the routing table. Setting it also pins DIAL to that address. |
 | `RECEIVER_BASE_PORT` | `3000` | First DIAL port. Each speaker gets its own port and keeps it across restarts (remembered in `DATA_DIR/devices.json`). A removed speaker's port is reused. |
 | `MEDIA_PORT` | `8000` | Streaming port |
@@ -194,7 +196,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 - As a workaround, use **Link with TV code**. Tap "TV code" on the status page, then in the YouTube app go to Settings → Watch on TV → Link with TV code. This uses YouTube's servers instead of local discovery.
 
 **It casts, but nothing plays.**
-- Run with `LOG_LEVEL=debug`. You'll see whether the renderer ever requests `/stream/...`.
+- Switch on debug logging (Logs view → **Log debug lines now**, or `LOG_LEVEL=debug`). You'll see whether the renderer ever requests `/stream/...`.
 - If it never connects, set `ADVERTISE_IP` to the LAN address and check the firewall on `MEDIA_PORT`.
 - With `OUTPUT_FORMAT=auto`, a renderer that doesn't start is tried with the next format, and the winner is remembered. To find the right one by hand, set `OUTPUT_FORMAT` to `mp4`, then `adts`, then `flac`, then `mp3`, and keep the first that plays.
 

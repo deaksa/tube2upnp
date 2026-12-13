@@ -7,6 +7,20 @@ const RING_SIZE = 2000;
 const ring = [];
 const listeners = new Set();
 let seq = 0;
+// Set from the status page to see more (debug) without a restart; wins over every logger's own
+// level, yt-cast-receiver's included. Not saved: a restart goes back to LOG_LEVEL.
+let override = null;
+
+/** The level set at runtime, or null (LOG_LEVEL applies). */
+export function logLevelOverride() {
+  return override;
+}
+
+/** Set (or with null, clear) the runtime level for every logger. */
+export function setLogLevelOverride(level) {
+  if (level !== null && LEVELS[level] === undefined) throw new Error(`Unknown log level "${level}"`);
+  override = level;
+}
 
 const fmt = (m) => m.map((x) => (typeof x === 'string' ? x
   : x instanceof Error ? (x.stack || x.message) : inspect(x, { depth: 3, breakLength: 160 }))).join(' ');
@@ -41,7 +55,7 @@ export class Logger {
   }
 
   #out(lvl, fn, msg) {
-    if (this.level < LEVELS[lvl]) return;
+    if ((override !== null ? LEVELS[override] : this.level) < LEVELS[lvl]) return;
     const ts = new Date();
     const head = `${ts.toISOString()} ${lvl.toUpperCase().padEnd(5)}${this.prefix ? ' ' + this.prefix : ''}`;
     fn(head, ...msg);

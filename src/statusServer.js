@@ -7,7 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
-import { recentLogs, onLog } from './logger.js';
+import { recentLogs, onLog, logLevelOverride, setLogLevelOverride } from './logger.js';
 import { stats } from './stats.js';
 import { CATEGORIES } from './sponsorblock.js';
 
@@ -78,7 +78,7 @@ export function startStatusServer(config, { devices, mediaServer, settings, hist
   const warnedHosts = new Set();
   const routes = [
     ['GET', /^\/api\/status$/, async () => ({
-      app: { version: stats.info.version, uptimeS: Math.round((Date.now() - stats.started) / 1000),
+      app: { version: stats.info.version, build: stats.info.build ?? null, uptimeS: Math.round((Date.now() - stats.started) / 1000),
         outputFormat: config.outputFormat, prefetch: config.prefetch, gapless: config.gapless,
         youtube: account?.status() ?? null },
       renderers: devices.list(),
@@ -87,6 +87,16 @@ export function startStatusServer(config, { devices, mediaServer, settings, hist
       ...stats.snapshot(), cache: await mediaServer.cacheInfo(), youtube: (await account?.details()) ?? null,
     })],
     ['GET', /^\/api\/logs$/, async (_m, url) => ({ lines: recentLogs(Number(url.searchParams.get('after')) || 0) })],
+    ['GET', /^\/api\/loglevel$/, async () => ({ level: logLevelOverride() ?? config.logLevel, configured: config.logLevel, override: logLevelOverride() })],
+    ['POST', /^\/api\/loglevel$/, async (_m, _url, req) => {
+      const { level } = await readJson(req);
+      if (level !== null && !['error', 'warn', 'info', 'debug'].includes(level)) {
+        throw Object.assign(new Error('"level" must be error, warn, info, debug or null'), { status: 400 });
+      }
+      setLogLevelOverride(level === config.logLevel ? null : level);
+      log.info(`Log level ${level === null || level === config.logLevel ? `back to ${config.logLevel} (LOG_LEVEL)` : `set to ${level} until restart`} from the status page`);
+      return { level: logLevelOverride() ?? config.logLevel, configured: config.logLevel, override: logLevelOverride() };
+    }],
     ['GET', /^\/api\/settings$/, async () => ({
       sponsorblock: { ...settings.sponsorblock, envEnabled: config.sponsorblock, envCategories: config.sponsorblockCategories },
       sponsorblockCategories: CATEGORIES,
