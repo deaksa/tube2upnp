@@ -64,7 +64,7 @@ test('yt-cast-receiver: a cast launched with topic=music goes to the YouTube Mus
   assert.equal(pick(['cl'], { topic: ['music'] }), 'm');
 });
 
-test('yt-cast-receiver: the patches that make it talk like a TV apply cleanly and only once', () => {
+test('yt-cast-receiver: the patches after the first two apply cleanly and only once', () => {
   const patches = PATCHES.slice(2);
   const files = [...new Set(patches.map((p) => p.file.join('/')))];
   for (const file of files) {
@@ -87,19 +87,6 @@ test('yt-cast-receiver: the patches that make it talk like a TV apply cleanly an
     }
     assert.equal(src, installed, file);
   }
-});
-
-test('yt-cast-receiver: nowPlaying carries what a TV sends, and getPartyGamesMode is answered', async () => {
-  const { default: Message } = await import(libFile(['lib', 'app', 'Message.js']));
-  const state = { status: 1, position: 5, duration: 100, cpn: 'c', queue: { current: { id: 'abcdefghijk', context: { playlistId: 'L', index: 2 } } } };
-  const { payload } = new Message.NowPlaying(1, state);
-  assert.equal(payload.playabilityStatus, 'OK');
-  assert.equal(payload.mdxExpandedReceiverVideoIdList, 'abcdefghijk');
-  assert.equal(payload.allowLike, true);
-  assert.equal(payload.currentTime, 5);
-  assert.deepEqual(new Message.NowPlaying(1, null).payload, {}, 'nothing playing: an empty nowPlaying, as before');
-  const app = readFileSync(libFile(['lib', 'app', 'YouTubeApp.js']), 'utf8');
-  assert.match(app, /case 'getPartyGamesMode':[^\n]*\{\n\s+sendMessages\.push\(new Message\(AID, 'onPartyGamesModeChanged', \{ isActive: false \}\)\);/);
 });
 
 test('yt-cast-receiver: the screen gets an id with a secret and sends the secret, as YouTube\'s TV client', async () => {

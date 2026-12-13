@@ -10,31 +10,18 @@
 //    phone's YouTube app sits too. Since then YouTube Music doesn't follow playback, and the
 //    YouTube app joins as a "SECONDARY" remote that can't switch videos. topic=music now picks
 //    the YouTube Music session, as theme=m does.
-// 3-6. Since mid-December 2026 the YouTube Music app ignores our playback state (0:00, a play
-//    button, grey cover) while it still follows a real TV. Listening in on an LG TV's lounge
-//    showed what the TV does differently, and these copy it:
-//    3. its nowPlaying carries playabilityStatus=OK, allowLike/allowDislike and
-//       mdxExpandedReceiverVideoIdList (the library sends none of them);
-//    4. it reports progress with nowPlaying, never onStateChange, so nowPlaying now goes out
-//       with every state or position change too;
-//    5. it answers getPartyGamesMode (onPartyGamesModeChanged isActive=false), which the
-//       library leaves unanswered;
-//    6. its screen capabilities include "mus".
-// 7-12. A screen id with a secret. YouTube's own TV client (youtube.com/tv, December 2026) asks
-//    generate_screen_id for one (enable_screen_id_secret_generation=true; the answer is JSON
-//    with screenId and screenIdSecret) and sends screenIdSecret with
-//    enforce_screen_id_secret_validation=true in every lounge bind and pairing request. A
-//    signed-out one of those works with YouTube Music, ours (a plain screen id) doesn't. The
-//    secret is stored with the screen id (mdxContext); a stored screen id without one is
-//    replaced by a new one, which apps see as a new screen with the same name.
-//    Tried as well and taken out again, because the app didn't follow playback with any of
-//    them: keeping topic=music in the YouTube session, a TV's DIAL deviceInfo, answering
-//    getSubtitlesTrack, the TV app's screen name (lb-v4), playabilityStatus in onStateChange,
-//    the whole queue in nowPlaying, audio track and quality messages, a TV's Music client
-//    version and mdxVersion 3. Recording a browser's lounge traffic showed YouTube passes our
-//    state on to the app, which ignores it; what's still different from a TV is how YouTube
-//    registered the screen (clientName unknown instead of tvhtml5, no short-lived lounge
-//    token), which the receiver doesn't control.
+// 3-8. A screen id with a secret. Since mid-December 2026 YouTube Music (phone app and
+//    music.youtube.com) connected but ignored the receiver's state: 0:00, a play button, no
+//    controls. YouTube's own TV client (youtube.com/tv) asks generate_screen_id for an id with
+//    a secret (enable_screen_id_secret_generation=true; the answer is JSON with screenId and
+//    screenIdSecret) and sends screenIdSecret with enforce_screen_id_secret_validation=true in
+//    every lounge bind and pairing request. Doing the same fixed it. The secret is stored with
+//    the screen id (mdxContext); a stored screen id without one is replaced by a new one,
+//    which apps see as a new screen with the same name.
+//    Tried before that and taken out again, because none of it helped: messages copied from a
+//    TV (nowPlaying fields and timing, getPartyGamesMode, getSubtitlesTrack, audio track and
+//    quality, the "mus" capability), a TV's deviceInfo and client version, the TV app's screen
+//    name (lb-v4), mdxVersion 3, and one session for both apps.
 //
 // Run as `node src/ytcrPatch.js` by `npm install`/`npm ci` (postinstall) and in the Docker
 // build; index.js checks at start that it was. Idempotent. If the library changed so that a
@@ -71,49 +58,6 @@ export const PATCHES = [
     // Replaces the anchor.
     replace: (marker) => `        let theme = (Array.isArray(themeData) ? themeData[0] : themeData);
         ${marker} if ([].concat(launchData.topic ?? []).includes('music')) theme = 'm';
-`,
-  },
-  {
-    name: 'nowPlaying carries the fields a TV sends',
-    file: ['lib', 'app', 'Message.js'],
-    marker: '/* tube2upnp: nowPlaying as a TV sends it */',
-    requires: 'class NowPlaying extends Message',
-    anchor: `                payload.seekableEndTime = playerState.duration;
-`,
-    add: (marker) => `                ${marker} Object.assign(payload, { playabilityStatus: 'OK', allowLike: true, allowDislike: true, mdxExpandedReceiverVideoIdList: playerState.queue.current.id });
-`,
-  },
-  {
-    name: 'nowPlaying goes out with every state or position change',
-    file: ['lib', 'app', 'YouTubeApp.js'],
-    marker: '/* tube2upnp: a TV reports progress with nowPlaying */',
-    requires: '_YouTubeApp_handlePlayerStateEvent = function',
-    anchor: `    if (volumeChanged) {
-`,
-    replace: (marker) => `    ${marker} if ((statusChanged || positionChanged) && !messages.some((m) => m.name === 'nowPlaying')) messages.push(new Message.NowPlaying(AID, current));
-    if (volumeChanged) {
-`,
-  },
-  {
-    name: 'getPartyGamesMode is answered',
-    file: ['lib', 'app', 'YouTubeApp.js'],
-    marker: '/* tube2upnp: answer getPartyGamesMode as a TV does */',
-    requires: "case 'getVolume':",
-    anchor: '        default:\n            __classPrivateFieldGet(this, _YouTubeApp_logger, "f").debug(`[yt-cast-receiver] (AID: ${AID}) (${client.name}) Not handled: ',
-    replace: (marker) => `        case 'getPartyGamesMode': ${marker} {
-            sendMessages.push(new Message(AID, 'onPartyGamesModeChanged', { isActive: false }));
-            break;
-        }
-` + '        default:\n            __classPrivateFieldGet(this, _YouTubeApp_logger, "f").debug(`[yt-cast-receiver] (AID: ${AID}) (${client.name}) Not handled: ',
-  },
-  {
-    name: 'the screen announces the "mus" capability',
-    file: ['lib', 'app', 'BindParams.js'],
-    marker: '/* tube2upnp: a TV announces mus */',
-    requires: 'class BindParams',
-    anchor: `        this.capabilities = 'dsp,mic,dpa,ntb';
-`,
-    replace: (marker) => `        ${marker} this.capabilities = 'dsp,mic,dpa,ntb,mus';
 `,
   },
   {
