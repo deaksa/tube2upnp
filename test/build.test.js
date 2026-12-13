@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { patchSource, sessionFile, libFile, isPatched, MARKER, PATCHES } from '../src/ytcrPatch.js';
+import { patchSource, sessionFile, libFile, isPatched, MARKER, PATCHES, EXPERIMENTS } from '../src/ytcrPatch.js';
 import { readGit, buildInfo } from '../src/buildInfo.js';
 
 const installed = readFileSync(sessionFile(), 'utf8');
@@ -65,16 +65,49 @@ test('yt-cast-receiver: a cast launched with topic=music goes to the YouTube Mus
 });
 
 test('yt-cast-receiver: the patches that make it talk like a TV apply cleanly and only once', () => {
-  for (const patch of PATCHES.slice(2)) {
-    const installed = readFileSync(libFile(patch.file), 'utf8');
-    const done = patch.add ? patch.anchor + patch.add(patch.marker) : patch.replace(patch.marker);
-    assert.ok(installed.includes(done), `installed: ${patch.name}`);
-    const original = installed.replace(done, patch.anchor);
-    const { src, status } = patchSource(original, patch);
-    assert.equal(status, 'patched', patch.name);
-    assert.equal(src, installed, patch.name);
-    assert.equal(patchSource(src, patch).status, 'already', patch.name);
+  const patches = PATCHES.slice(2);
+  const files = [...new Set(patches.map((p) => p.file.join('/')))];
+  for (const file of files) {
+    const mine = patches.filter((p) => p.file.join('/') === file);
+    const installed = readFileSync(libFile(file.split('/')), 'utf8');
+    // Undo them, last first (a later one can sit next to an earlier one's text) ...
+    let original = installed;
+    for (const patch of [...mine].reverse()) {
+      const done = patch.add ? patch.anchor + patch.add(patch.marker) : patch.replace(patch.marker);
+      assert.ok(original.includes(done), `installed: ${patch.name}`);
+      original = original.replace(done, patch.anchor);
+    }
+    // ... and apply them again, in order.
+    let src = original;
+    for (const patch of mine) {
+      const r = patchSource(src, patch);
+      assert.equal(r.status, 'patched', patch.name);
+      assert.equal(patchSource(r.src, patch).status, 'already', patch.name);
+      src = r.src;
+    }
+    assert.equal(src, installed, file);
   }
+});
+
+test('yt-cast-receiver: YTCR_EXPERIMENTS switches the experiments on, one by one', () => {
+  const app = readFileSync(libFile(['lib', 'app', 'YouTubeApp.js']), 'utf8');
+  const from = app.indexOf('        let theme =');
+  const lines = app.slice(from, app.indexOf('        const session =', from));
+  const pick = (env, themeData, launchData) => {
+    const saved = process.env.YTCR_EXPERIMENTS;
+    if (env === undefined) delete process.env.YTCR_EXPERIMENTS; else process.env.YTCR_EXPERIMENTS = env;
+    try {
+      return new Function('themeData', 'launchData', lines + 'return theme;')(themeData, launchData);
+    } finally {
+      if (saved === undefined) delete process.env.YTCR_EXPERIMENTS; else process.env.YTCR_EXPERIMENTS = saved;
+    }
+  };
+  const music = { theme: 'cl', topic: 'music' };
+  assert.equal(pick(undefined, 'cl', music), 'm');
+  assert.equal(pick('dialfull', 'cl', music), 'm');
+  assert.equal(pick('dialfull, ytsession', 'cl', music), 'cl', 'the YouTube session, as a TV');
+  assert.equal(pick('ytsession', 'm', { theme: 'm' }), 'm', 'theme=m stays YouTube Music');
+  assert.deepEqual(EXPERIMENTS, ['ytsession', 'dialfull', 'tvhello']);
 });
 
 test('yt-cast-receiver: nowPlaying carries what a TV sends, and getPartyGamesMode is answered', async () => {

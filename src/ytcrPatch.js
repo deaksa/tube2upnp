@@ -20,6 +20,14 @@
 //    5. it answers getPartyGamesMode (onPartyGamesModeChanged isActive=false), which the
 //       library leaves unanswered;
 //    6. its screen capabilities include "mus".
+// 7-9. Further guesses at what YouTube Music misses, switched on with YTCR_EXPERIMENTS (a
+//    comma-separated list, read when the receiver runs) so they can be tried without a rebuild:
+//    7. "ytsession": topic=music stays in the YouTube session (undoes 2), as a real TV keeps
+//       one screen for both apps;
+//    8. "dialfull": the screen's deviceInfo says DIAL additional data is fully supported by a
+//       system DIAL server, as the TV's does;
+//    9. "tvhello": getSubtitlesTrack (sent by the app on connecting) is answered, together
+//       with onPlaylistModeChanged (shuffle and loop off), as the TV announces them.
 //
 // Run as `node src/ytcrPatch.js` by `npm install`/`npm ci` (postinstall) and in the Docker
 // build; index.js checks at start that it was. Idempotent. If the library changed so that a
@@ -29,6 +37,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const EXP = "(process.env.YTCR_EXPERIMENTS ?? '').split(',').map((e) => e.trim()).includes(";
 
 export const PATCHES = [
   {
@@ -101,7 +111,45 @@ export const PATCHES = [
     replace: (marker) => `        ${marker} this.capabilities = 'dsp,mic,dpa,ntb,mus';
 `,
   },
-];
+  {
+    name: 'YTCR_EXPERIMENTS=ytsession keeps topic=music in the YouTube session',
+    file: ['lib', 'app', 'YouTubeApp.js'],
+    marker: '/* tube2upnp: experiment ytsession */',
+    requires: 'Invalid launch data. Unknown theme',
+    anchor: `        /* tube2upnp: topic=music is YouTube Music */ if ([].concat(launchData.topic ?? []).includes('music')) theme = 'm';
+`,
+    add: (marker) => `        ${marker} if (EXP('ytsession')) theme = (Array.isArray(themeData) ? themeData[0] : themeData);
+`,
+  },
+  {
+    name: 'YTCR_EXPERIMENTS=dialfull describes the screen as a TV does',
+    file: ['lib', 'app', 'BindParams.js'],
+    marker: '/* tube2upnp: experiment dialfull */',
+    requires: 'class BindParams',
+    anchor: `            model: options.model
+        };
+`,
+    add: (marker) => `        ${marker} if (EXP('dialfull')) Object.assign(this.deviceInfo, { dialAdditionalDataSupportLevel: 'full', mdxDialServerType: 'MDX_DIAL_SERVER_TYPE_SYSTEM' });
+`,
+  },
+  {
+    name: 'YTCR_EXPERIMENTS=tvhello answers getSubtitlesTrack as a TV does',
+    file: ['lib', 'app', 'YouTubeApp.js'],
+    marker: '/* tube2upnp: experiment tvhello */',
+    requires: "case 'getVolume':",
+    anchor: '        default:\n            __classPrivateFieldGet(this, _YouTubeApp_logger, "f").debug(`[yt-cast-receiver] (AID: ${AID}) (${client.name}) Not handled: ',
+    // Without the experiment it falls through to default ("Not handled"), as before.
+    replace: (marker) => `        case 'getSubtitlesTrack': ${marker} if (EXP('tvhello')) {
+            const videoId = (await __classPrivateFieldGet(this, _YouTubeApp_player, "f").getState()).queue.current?.id ?? '';
+            sendMessages.push(new Message(AID, 'onSubtitlesTrackChanged', { videoId }), new Message(AID, 'onPlaylistModeChanged', { shuffleEnabled: false, loopEnabled: false }));
+            break;
+        }
+` + '        default:\n            __classPrivateFieldGet(this, _YouTubeApp_logger, "f").debug(`[yt-cast-receiver] (AID: ${AID}) (${client.name}) Not handled: ',
+  },
+].map((p) => ({ ...p, add: p.add && ((m) => p.add(m).replaceAll('EXP(', EXP)), replace: p.replace && ((m) => p.replace(m).replaceAll('EXP(', EXP)) }));
+
+/** The experiments YTCR_EXPERIMENTS can switch on (see 7-9 above). */
+export const EXPERIMENTS = ['ytsession', 'dialfull', 'tvhello'];
 
 /** Session.end()'s marker (the first patch), kept for callers that check only that one. */
 export const MARKER = PATCHES[0].marker;
