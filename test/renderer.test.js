@@ -63,6 +63,24 @@ test('init handles embedded renderer and names the receiver', async (t) => {
   await r.destroy();
 });
 
+test('YTCR_EXPERIMENTS=lbapp binds the receiver as YouTube\'s TV app', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const saved = process.env.YTCR_EXPERIMENTS;
+  t.after(() => { if (saved === undefined) delete process.env.YTCR_EXPERIMENTS; else process.env.YTCR_EXPERIMENTS = saved; });
+  delete process.env.YTCR_EXPERIMENTS;
+  const plain = setup(fake);
+  await plain.r.init();
+  assert.equal(plain.opts().app.screenApp, undefined, 'the library\'s own name by default');
+  await plain.r.destroy();
+  process.env.YTCR_EXPERIMENTS = 'dialfull, lbapp';
+  const lb = setup(fake);
+  await lb.r.init();
+  assert.equal(lb.opts().app.screenApp, 'lb-v4');
+  assert.ok(lb.opts().app.playlistRequestHandler);
+  await lb.r.destroy();
+});
+
 test('doPlay loads short URL with DIDL metadata and plays', async (t) => {
   const fake = await startFakeRenderer();
   t.after(() => fake.server.close());

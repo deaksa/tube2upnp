@@ -107,7 +107,7 @@ test('yt-cast-receiver: YTCR_EXPERIMENTS switches the experiments on, one by one
   assert.equal(pick('dialfull', 'cl', music), 'm');
   assert.equal(pick('dialfull, ytsession', 'cl', music), 'cl', 'the YouTube session, as a TV');
   assert.equal(pick('ytsession', 'm', { theme: 'm' }), 'm', 'theme=m stays YouTube Music');
-  assert.deepEqual(EXPERIMENTS, ['ytsession', 'dialfull', 'tvhello']);
+  assert.deepEqual(EXPERIMENTS, ['ytsession', 'dialfull', 'tvhello', 'lbapp']);
 });
 
 test('yt-cast-receiver: nowPlaying carries what a TV sends, and getPartyGamesMode is answered', async () => {
