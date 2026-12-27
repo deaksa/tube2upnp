@@ -67,6 +67,7 @@ export class Renderer extends Player {
   #prefetchFailures = new Map(); // videoId -> { count, until }
   #polling = false;
   #gaplessSupported = null; // null = unknown, learned from SetNextAVTransportURI
+  #nextOnRenderer = false; // a NextURI we sent may still be in the renderer's "next" slot
   #destroyed = false;
   #told = null;            // what the app was last told: { position, at, playing }
   #receiverStale = null;   // { at, timer, pausedSince } after its YouTube connection broke
@@ -689,7 +690,11 @@ export class Renderer extends Player {
     const currentId = this.#current.video.id;
 
     if (!up || up.id === currentId) {
-      if (this.#queued?.sentToRenderer) {
+      // Not only the track queued for this one: loading a new track doesn't empty the "next"
+      // slot on every renderer (a Yamaha kept it), so a lone video cast after a YouTube Music
+      // queue would play on into that queue's next track.
+      if (this.#queued?.sentToRenderer || this.#nextOnRenderer) {
+        this.#nextOnRenderer = false;
         await this.#safeCall('AVTransport', 'SetNextAVTransportURI', { InstanceID: 0, NextURI: '', NextURIMetaData: '' });
       }
       this.#queued = null;
@@ -729,6 +734,7 @@ export class Renderer extends Player {
         InstanceID: 0, NextURI: q.item.url, NextURIMetaData: q.item.metadata,
       });
       q.sentToRenderer = true;
+      this.#nextOnRenderer = true;
       if (this.#gaplessSupported === null) this.log.info('Renderer supports gapless playback (SetNextAVTransportURI)');
       this.#gaplessSupported = true;
     } catch (err) {
@@ -1066,6 +1072,22 @@ export class Renderer extends Player {
     return dur - (c.lastRel ?? 0) <= slack;
   }
 
+  /**
+   * Has the renderer moved from near the end of our track to another stream of ours that we
+   * didn't queue? Right after a load it can still name the previous stream, but then our
+   * track hasn't played yet (maxRel), so that isn't taken for this.
+   */
+  #playedPastEnd() {
+    const c = this.#current;
+    const uri = this.#position?.uri;
+    const dur = this.nowPlaying?.duration;
+    if (!c || !dur || !this.#isStale(uri) || !uri.includes('/stream/')) return false;
+    if (this.#queued?.sentToRenderer && uri.includes(this.#queued.item.streamPath)) return false;
+    if (!((c.maxRel ?? 0) > c.startAt + 5)) return false;
+    const slack = Math.max(10, (3 * this.cfg.pollIntervalMs) / 1000);
+    return dur - (c.lastRel ?? 0) <= slack;
+  }
+
   /** Does the renderer name our current stream? (Not just "not stale": an empty URI says nothing.) */
   #playsOurs(uri) {
     const ours = this.#current?.streamPath;
@@ -1287,12 +1309,25 @@ export class Renderer extends Player {
         this.#stopPolling();
         this.#advanced = this.#queued;
         this.#queued = null;
+        this.#nextOnRenderer = false;
         this.log.info('Renderer continued into the next track');
         if (!(await this.next())) {
           this.#advanced = null;
           // Queue ended (the stop above skipped the device): stop the track it played on into.
           if (this.status === PLAYER_STATUSES.STOPPED) await this.#ok('AVTransport', 'Stop', { InstanceID: 0 });
         }
+        return;
+      }
+      if (this.#playedPastEnd()) {
+        // A "next" left on the renderer that we couldn't clear (see #maintainNext): it played
+        // on from our track into one nobody asked for, and the app would count on past the
+        // end of ours. Stop it, and go on as if our track had ended.
+        this.#stopPolling();
+        this.#nextOnRenderer = false;
+        this.log.warn('Renderer played on into a track that is no longer queued - stopping it and advancing the queue');
+        this.#expectStop = true;
+        await this.#safeCall('AVTransport', 'Stop', { InstanceID: 0 });
+        await this.next();
         return;
       }
       const c = this.#current;
