@@ -41,6 +41,7 @@ services:
       DISCOVERY_INTERVAL: ${DISCOVERY_INTERVAL:-300}
       DEVICE_CHECK_INTERVAL: ${DEVICE_CHECK_INTERVAL:-30}  # check remembered speakers this often (s)
       DEVICE_OFFLINE_AFTER: ${DEVICE_OFFLINE_AFTER:-3}     # missed checks before a speaker goes offline
+      SCREEN_ID_MAX_AGE_DAYS: ${SCREEN_ID_MAX_AGE_DAYS:-7} # renew the YouTube screen id this old (days)
       SPONSORBLOCK_API: ${SPONSORBLOCK_API:-}
       YTDLP_FORMAT: ${YTDLP_FORMAT:-}
       YTDLP_EXTRA_ARGS: ${YTDLP_EXTRA_ARGS:-} # e.g. --cookies /data/cookies.txt

@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import YouTubeCastReceiver, { Player, PLAYER_STATUSES, AUTOPLAY_MODES } from 'yt-cast-receiver';
 import { RendererDataStore } from './dataStore.js';
+import { SCREEN_CONTEXT_KEYS, secretCreatedAt } from './screenSecret.js';
 import { fetchDescription, fetchScpd, fetchIcon, pickIcon, didlTitle, buildDidl, sinkAccepts } from './upnp.js';
 import { localAddressFor } from './net.js';
 import { callAction, parseSink, UpnpError } from './soap.js';
@@ -30,6 +31,13 @@ const RECEIVER_SETTLE_MS = 10 * 1000;
 const RECEIVER_PAUSED_MAX_MS = 10 * 60 * 1000;
 // An app that found us over DIAL normally connects within a few seconds.
 const SENDER_CONNECT_TIMEOUT_MS = 20 * 1000;
+// The screen ids' secrets are renewed SCREEN_ID_MAX_AGE_DAYS old (YouTube Music stopped taking
+// one 14 days old, see screenSecret.js), checked this often. Until OVERDUE, it waits for a
+// moment when no app is connected and nothing is paused; after that only for nothing playing.
+const DAY_MS = 24 * 3600 * 1000;
+const SCREEN_ID_MAX_AGE_DAYS = 7;
+const SCREEN_SECRET_OVERDUE_MS = DAY_MS;
+const SCREEN_SECRET_CHECK_MS = 3600 * 1000;
 
 export class Renderer extends Player {
   #call;
@@ -72,6 +80,8 @@ export class Renderer extends Player {
   #receiverStale = null;   // { at, timer, pausedSince } after its YouTube connection broke
   #connectWatch = null;    // timer: an app is connecting (DIAL); a sender should follow
   #connectFailures = 0;    // connections that never came, in a row
+  #secretTimer = null;     // checks the age of the screen ids' secrets
+  #renewing = false;       // replacing the receiver for a new screen id
 
   /**
    * @param {object} p
@@ -204,10 +214,55 @@ export class Renderer extends Player {
       this.log.info(`Stream format set to "${override}" for this renderer`);
     }
 
+    const created = await this.#screenSecretCreated();
+    if (created && Date.now() - created >= this.#secretMaxAge) await this.#dropScreenIds(created);
     this.#receiver = this.#newReceiver();
     await this.#receiver.start();
     this.log.info(`Cast receiver "${this.name}" ready on ${this.#ip}:${this.port}`);
+    this.#secretTimer = setInterval(() => {
+      this.#checkScreenSecret().catch((err) => this.log.debug('Checking the screen id failed:', err.message));
+    }, this.cfg.screenSecretCheckMs ?? SCREEN_SECRET_CHECK_MS);
+    this.#secretTimer.unref?.();
     return true;
+  }
+
+  get #secretMaxAge() {
+    return (this.cfg.screenIdMaxAgeDays ?? SCREEN_ID_MAX_AGE_DAYS) * DAY_MS;
+  }
+
+  /** When the oldest stored screen id secret was made (ms), or null if there's none. */
+  async #screenSecretCreated() {
+    let oldest = null;
+    for (const key of SCREEN_CONTEXT_KEYS) {
+      const at = secretCreatedAt((await this.#store.get(key))?.screenIdSecret);
+      if (at && (oldest === null || at < oldest)) oldest = at;
+    }
+    return oldest;
+  }
+
+  /** Forget the stored screen ids, so the next receiver gets new ones with a new secret. */
+  async #dropScreenIds(created) {
+    const days = Math.floor((Date.now() - created) / DAY_MS);
+    this.log.info(`The YouTube screen id is ${days} day(s) old - getting a new one`);
+    for (const key of SCREEN_CONTEXT_KEYS) await this.#store.remove(key);
+  }
+
+  /** Replace the receiver once its screen id secret is too old and the moment suits. */
+  async #checkScreenSecret() {
+    if (this.#destroyed || !this.#receiver || this.#receiverStale || this.#renewing) return;
+    const created = await this.#screenSecretCreated();
+    if (!created) return;
+    const age = Date.now() - created;
+    if (age < this.#secretMaxAge) return;
+    if (this.status === PLAYER_STATUSES.PLAYING || this.status === PLAYER_STATUSES.LOADING) return;
+    const overdue = age >= this.#secretMaxAge + (this.cfg.screenSecretOverdueMs ?? SCREEN_SECRET_OVERDUE_MS);
+    if (!overdue && (this.status === PLAYER_STATUSES.PAUSED || this.connectedSenders.length)) return;
+    this.#renewing = true;
+    try {
+      await this.#restartReceiver({ renew: created });
+    } finally {
+      this.#renewing = false;
+    }
   }
 
   /** A new yt-cast-receiver for this speaker (at start, and to replace one that broke). */
@@ -334,13 +389,13 @@ export class Renderer extends Player {
     this.#receiverStale = null;
   }
 
-  async #restartReceiver() {
+  async #restartReceiver({ renew = null } = {}) {
     // A new receiver, not stop() and start() of the old one: after YouTube dropped its session
     // ("Unknown SID") a restarted receiver still answered DIAL but no app could connect;
     // only starting afresh helped. The old one is silenced first so its own end (a
     // 'terminate' while stopping) can't reach the device manager.
     const old = this.#receiver;
-    this.log.warn('Replacing the cast receiver after its YouTube connection broke');
+    if (!renew) this.log.warn('Replacing the cast receiver after its YouTube connection broke');
     old.removeAllListeners();
     try {
       if (old.status === 'running') await old.stop();
@@ -349,6 +404,7 @@ export class Renderer extends Player {
     }
     if (this.#destroyed || this.#receiver !== old) return;
     try {
+      if (renew) await this.#dropScreenIds(renew);
       this.#receiver = this.#newReceiver();
       await this.#receiver.start();
       this.log.info(`Cast receiver "${this.name}" ready again`);
@@ -365,6 +421,7 @@ export class Renderer extends Player {
     this.#destroyed = true;
     this.#clearReceiverStale();
     clearTimeout(this.#connectWatch);
+    clearInterval(this.#secretTimer);
     this.#loadSeq++;
     this.#current = null;
     this.#queued = null;

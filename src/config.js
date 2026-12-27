@@ -54,6 +54,9 @@ export const config = Object.freeze({
   // checks in a row one goes offline and its cast receiver stops.
   deviceCheckInterval: Math.max(5, int('DEVICE_CHECK_INTERVAL', 30)),
   deviceOfflineAfter: Math.max(1, int('DEVICE_OFFLINE_AFTER', 3)),
+  // YouTube stops taking a receiver's screen id secret after a while (14 days was too old in
+  // December 2026); a new screen id is fetched once the stored one is this many days old.
+  screenIdMaxAgeDays: Math.max(1, int('SCREEN_ID_MAX_AGE_DAYS', 7)),
 
   // Only expose renderers whose friendly name matches INCLUDE and does not match EXCLUDE.
   include: regex('RENDERER_INCLUDE'),
