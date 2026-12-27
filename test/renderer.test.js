@@ -1111,7 +1111,7 @@ test('a screen id secret too old is renewed: at start, and later once no app use
   await r.destroy();
 
   // Later: the receiver is replaced, not while something plays or an app is connected...
-  const setupLater = setup(fake, { screenSecretCheckMs: 20, screenSecretMaxAgeMs: 8 * day }, dataDir);
+  const setupLater = setup(fake, { screenSecretCheckMs: 20, screenIdMaxAgeDays: 8 }, dataDir);
   r = setupLater.r;
   await r.init();
   r.setLogger(new Logger('none'));

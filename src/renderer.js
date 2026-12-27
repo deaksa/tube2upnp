@@ -31,11 +31,12 @@ const RECEIVER_SETTLE_MS = 10 * 1000;
 const RECEIVER_PAUSED_MAX_MS = 10 * 60 * 1000;
 // An app that found us over DIAL normally connects within a few seconds.
 const SENDER_CONNECT_TIMEOUT_MS = 20 * 1000;
-// The screen ids' secrets are renewed this old (YouTube Music stopped taking one 14 days old,
-// see screenSecret.js), checked this often. Until OVERDUE, it waits for a moment when no app
-// is connected and nothing is paused; after that only for nothing playing.
-const SCREEN_SECRET_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
-const SCREEN_SECRET_OVERDUE_MS = 24 * 3600 * 1000;
+// The screen ids' secrets are renewed SCREEN_ID_MAX_AGE_DAYS old (YouTube Music stopped taking
+// one 14 days old, see screenSecret.js), checked this often. Until OVERDUE, it waits for a
+// moment when no app is connected and nothing is paused; after that only for nothing playing.
+const DAY_MS = 24 * 3600 * 1000;
+const SCREEN_ID_MAX_AGE_DAYS = 7;
+const SCREEN_SECRET_OVERDUE_MS = DAY_MS;
 const SCREEN_SECRET_CHECK_MS = 3600 * 1000;
 
 export class Renderer extends Player {
@@ -226,7 +227,7 @@ export class Renderer extends Player {
   }
 
   get #secretMaxAge() {
-    return this.cfg.screenSecretMaxAgeMs ?? SCREEN_SECRET_MAX_AGE_MS;
+    return (this.cfg.screenIdMaxAgeDays ?? SCREEN_ID_MAX_AGE_DAYS) * DAY_MS;
   }
 
   /** When the oldest stored screen id secret was made (ms), or null if there's none. */
@@ -241,7 +242,7 @@ export class Renderer extends Player {
 
   /** Forget the stored screen ids, so the next receiver gets new ones with a new secret. */
   async #dropScreenIds(created) {
-    const days = Math.floor((Date.now() - created) / (24 * 3600 * 1000));
+    const days = Math.floor((Date.now() - created) / DAY_MS);
     this.log.info(`The YouTube screen id is ${days} day(s) old - getting a new one`);
     for (const key of SCREEN_CONTEXT_KEYS) await this.#store.remove(key);
   }
