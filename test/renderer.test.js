@@ -9,6 +9,8 @@ import { Renderer } from '../src/renderer.js';
 import { PLAYER_STATUSES } from 'yt-cast-receiver';
 import { Logger } from '../src/logger.js';
 import { startFakeRenderer } from './fakeRenderer.js';
+import { makeSecret } from './makeSecret.js';
+import { RendererDataStore } from '../src/dataStore.js';
 
 class FakeReceiver extends EventEmitter {
   status = 'stopped';
@@ -17,7 +19,8 @@ class FakeReceiver extends EventEmitter {
   async start() { this.status = 'running'; this.starts++; }
   async stop() { this.status = 'stopped'; this.stops++; }
   enableAutoplayOnConnect() {}
-  getConnectedSenders() { return []; }
+  senders = [];
+  getConnectedSenders() { return this.senders; }
 }
 
 function setup(fake, overrides = {}, dataDir = mkdtempSync(path.join(tmpdir(), 'tube2upnp-')), extraDeps = {}) {
@@ -1079,5 +1082,59 @@ test('an app that finds us but never connects gets a new cast receiver, then a r
   await wait(150);
   assert.equal(receivers.length, 2);
   assert.deepEqual(terminated, ['Apps could not connect, even after a new cast receiver']);
+  await r.destroy();
+});
+
+test('a screen id secret too old is renewed: at start, and later once no app uses the receiver', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'tube2upnp-'));
+  const store = new RendererDataStore(dataDir, 'fake-renderer');
+  const day = 24 * 3600 * 1000;
+  const stored = (daysOld) => ({ screenId: `screen-${daysOld}`, screenIdSecret: makeSecret(Math.floor((Date.now() - daysOld * day) / 1000)) });
+  const keys = ['mdxContext.cl', 'mdxContext.m'];
+
+  // At start: an old one is forgotten before the receiver reads it, a young one is kept.
+  await store.set(keys[0], stored(3));
+  await store.set(keys[1], stored(9));
+  let { r } = setup(fake, { screenSecretCheckMs: 20 }, dataDir);
+  await r.init();
+  assert.equal(await store.get(keys[0]), null, 'both sessions get a new one');
+  assert.equal(await store.get(keys[1]), null);
+  await r.destroy();
+
+  await store.set(keys[0], stored(3));
+  ({ r } = setup(fake, { screenSecretCheckMs: 20 }, dataDir));
+  await r.init();
+  await wait(80);
+  assert.equal((await store.get(keys[0])).screenId, 'screen-3', 'young enough');
+  await r.destroy();
+
+  // Later: the receiver is replaced, not while something plays or an app is connected...
+  const setupLater = setup(fake, { screenSecretCheckMs: 20, screenSecretMaxAgeMs: 8 * day }, dataDir);
+  r = setupLater.r;
+  await r.init();
+  r.setLogger(new Logger('none'));
+  const { receivers } = setupLater;
+  await store.set(keys[1], stored(8.5)); // as if the receiver had been running for days
+  await r.play({ id: A, client: { key: 'YT' } }, 0);
+  await wait(100);
+  assert.equal(receivers.length, 1, 'not while playing');
+  await r.stop();
+  receivers[0].senders = [{ name: 'Phone' }];
+  await wait(100);
+  assert.equal(receivers.length, 1, 'not while an app is connected');
+  receivers[0].senders = [];
+  await until(() => receivers.length === 2);
+  assert.equal(receivers[0].stops, 1);
+  assert.equal(receivers[1].status, 'running');
+  assert.equal(await store.get(keys[1]), null, 'the new receiver gets a new screen id');
+  await wait(100);
+  assert.equal(receivers.length, 2, 'once');
+
+  // ...unless it is overdue: then only something playing holds it off.
+  await store.set(keys[1], stored(10));
+  receivers[1].senders = [{ name: 'Phone' }];
+  await until(() => receivers.length === 3);
   await r.destroy();
 });
