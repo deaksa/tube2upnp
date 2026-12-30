@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Renderer } from '../src/renderer.js';
 import { PLAYER_STATUSES } from 'yt-cast-receiver';
-import { Logger } from '../src/logger.js';
+import { Logger, onLog } from '../src/logger.js';
 import { startFakeRenderer } from './fakeRenderer.js';
 import { makeSecret } from './makeSecret.js';
 import { RendererDataStore } from '../src/dataStore.js';
@@ -1136,5 +1136,34 @@ test('a screen id secret too old is renewed: at start, and later once no app use
   await store.set(keys[1], stored(10));
   receivers[1].senders = [{ name: 'Phone' }];
   await until(() => receivers.length === 3);
+  await r.destroy();
+});
+
+test('after its YouTube connection broke, the new cast receiver gets a new screen id, and the answer is logged', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'tube2upnp-'));
+  const store = new RendererDataStore(dataDir, 'fake-renderer');
+  const ctx = { screenId: 'young', screenIdSecret: makeSecret(Math.floor(Date.now() / 1000) - 3600) };
+  await store.set('mdxContext.m', ctx);
+  await store.set('mdxContext.cl', ctx);
+  const lines = [];
+  t.after(onLog((l) => lines.push(l.text ?? String(l))));
+  const { r, opts, receivers } = setup(fake, { receiverCheckMs: 20, receiverSettleMs: 20 }, dataDir, { logger: new Logger('warn') });
+  await r.init();
+  assert.equal((await store.get('mdxContext.m')).screenId, 'young', 'kept at start: it is young');
+
+  const token = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+  const err = Object.assign(new Error('RPC connection request returned bad response'), {
+    info: { url: `https://www.youtube.com/api/lounge/bc/bind?screenIdSecret=${token}`, response: { status: 400, statusText: 'Bad Request', bodyUsed: false, text: async () => `<html>Unknown SID ${token}</html>` } },
+  });
+  opts().logger.error('[yt-cast-receiver] (YouTube Music) RPC connection terminated due to error:', err);
+  await until(() => receivers.length === 2);
+  assert.equal(await store.get('mdxContext.m'), null, 'a new screen id for the new receiver');
+  assert.equal(await store.get('mdxContext.cl'), null);
+  const answer = lines.find((l) => l.includes('YouTube answered the reconnect with HTTP 400 Bad Request'));
+  assert.ok(answer, 'the HTTP status is logged');
+  assert.match(answer, /Unknown SID/);
+  assert.ok(!lines.some((l) => l.includes(token)), 'no token in the log: neither the URL nor the answer');
   await r.destroy();
 });
