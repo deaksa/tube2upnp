@@ -68,6 +68,9 @@ export class Renderer extends Player {
   #vendor = null;          // last YXC status: { power, input, inputText, volume, playing }
   #current = null;         // { video, format, startAt, loadedAt, fetched }
   #queued = null;          // prepared next track: { video, item, sentToRenderer }
+  #lastQueues = new Map();  // app (client key) -> the queue it had when the receiver was reset
+  #activeClient = null;     // client key of the app that connected last
+  #restoring = false;
   #advanced = null;        // queued track the renderer already switched to by itself
   #prefetching = false;
   #trackFailed = false;    // the last #load failed on the track itself (yt-dlp, download), not the device
@@ -291,6 +294,7 @@ export class Renderer extends Player {
     receiver.enableAutoplayOnConnect(this.cfg.autoplayOnConnect);
     receiver.on('senderConnect', (s) => {
       this.#senderConnected();
+      this.#activeClient = s.client?.key ?? null;
       this.log.info(`Sender connected: ${s.user?.name ?? s.name}`);
     });
     receiver.on('senderDisconnect', (s) => this.log.info(`Sender disconnected: ${s.user?.name ?? s.name}`));
@@ -874,6 +878,64 @@ export class Renderer extends Player {
 
   async doPause() {
     return this.#ok('AVTransport', 'Pause', { InstanceID: 0 });
+  }
+
+  /**
+   * yt-cast-receiver resets the player, queue included, when the last app disconnects or another
+   * one (YouTube / YouTube Music) takes over. The app keeps showing its track though, and when it
+   * comes back its play button only sends "play", so remember what there was to play.
+   */
+  async reset(AID) {
+    const { id, videoIds, current } = this.queue.getState();
+    if (current?.client?.key) {
+      const active = this.status === PLAYER_STATUSES.PLAYING || this.status === PLAYER_STATUSES.PAUSED;
+      const position = active ? await this.getPosition().catch(() => 0) : 0;
+      this.#lastQueues.set(current.client.key, { id, videoIds: [...videoIds], current, position });
+    }
+    return super.reset(AID);
+  }
+
+  async resume(AID) {
+    const idle = this.status === PLAYER_STATUSES.IDLE || this.status === PLAYER_STATUSES.STOPPED;
+    if (this.#restoring) return false; // play tapped again while the track loads
+    if (!idle || this.queue.current) return super.resume(AID);
+    const last = this.#lastQueues.get(this.#activeClient);
+    // The app has sent another list in the meantime: the old track isn't what it shows.
+    const replaced = this.queue.id && !this.queue.videoIds.includes(last?.current.id);
+    if (!last || replaced) {
+      this.log.info('The app asked to play, but there is no track to go on with');
+      return super.resume(AID);
+    }
+    this.#restoring = true;
+    try {
+      this.log.info(`Going on with what the app played before it disconnected, at ${Math.floor(last.position)}s`);
+      if (last.id) await this.#restoreQueue(last);
+      // The app picked something else while the list was being restored.
+      if (this.queue.current && this.queue.current.id !== last.current.id) return false;
+      if (this.status !== PLAYER_STATUSES.IDLE && this.status !== PLAYER_STATUSES.STOPPED) return false;
+      return await this.play(this.queue.current ?? last.current, Math.floor(last.position), AID);
+    } finally {
+      this.#restoring = false;
+    }
+  }
+
+  /** The queue takes a list only as the app's setPlaylist message. */
+  async #restoreQueue({ id, videoIds, current }) {
+    const ids = this.queue.id ? this.queue.videoIds : videoIds; // the app's own, newer list wins
+    const at = current.context?.index;
+    const index = ids[at] === current.id ? at : ids.indexOf(current.id);
+    if (index < 0) return;
+    await this.queue.updateByMessage({
+      name: 'setPlaylist',
+      payload: {
+        listId: this.queue.id ?? id,
+        videoIds: ids.join(','),
+        videoId: current.id,
+        currentIndex: String(index),
+        ctt: current.context?.ctt,
+        params: current.context?.params,
+      },
+    }, current.client);
   }
 
   async doResume() {

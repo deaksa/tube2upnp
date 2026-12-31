@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Renderer } from '../src/renderer.js';
 import { PLAYER_STATUSES } from 'yt-cast-receiver';
+import { QueuePlaylistRequestHandler } from '../src/playlistHandler.js';
 import { Logger, onLog } from '../src/logger.js';
 import { startFakeRenderer } from './fakeRenderer.js';
 import { makeSecret } from './makeSecret.js';
@@ -215,6 +216,7 @@ test('casting mid-video with a non-seekable format starts the stream at that pos
 
 const A = 'AAAAAAAAAAA';
 const B = 'BBBBBBBBBBB';
+const C = 'CCCCCCCCCCC';
 const wait = (ms) => new Promise((res) => setTimeout(res, ms));
 /** Wait for a condition instead of a fixed time, so a loaded machine can't make a test flaky. */
 async function until(cond, ms = 5000) {
@@ -1224,5 +1226,57 @@ test('after its YouTube connection broke, the new cast receiver gets a new scree
   assert.ok(answer, 'the HTTP status is logged');
   assert.match(answer, /Unknown SID/);
   assert.ok(!lines.some((l) => l.includes(token)), 'no token in the log: neither the URL nor the answer');
+  await r.destroy();
+});
+
+test('play after reconnecting goes on with the queue the app had, not with nothing', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const youtube = { getPreviousNextVideos: async () => ({ previous: null, next: null }), setLogger() {}, reset() {} };
+  const { r, resolves, receiver } = setup(fake, {}, undefined, { createPlaylistHandler: () => new QueuePlaylistRequestHandler(youtube) });
+  await r.init();
+  r.setLogger(new Logger('none'));
+  r.queue.setLogger(new Logger('none'));
+  r.queue.setRequestHandler(new QueuePlaylistRequestHandler(youtube));
+  const MUSIC = { key: 'YTMUSIC', theme: 'm', name: 'YouTube Music' };
+  const YT = { key: 'YT', theme: 'cl', name: 'YouTube' };
+  const connect = (client) => receiver().emit('senderConnect', { name: 'Phone', client });
+  const setPlaylist = (listId, ids, i, client) => r.queue.updateByMessage(
+    { name: 'setPlaylist', payload: { listId, videoIds: ids.join(','), videoId: ids[i], currentIndex: String(i) } }, client);
+
+  connect(MUSIC);
+  await setPlaylist('RDmusic', [A, B, C], 1, MUSIC);
+  await r.play(r.queue.current, 40);
+  await r.pause();
+  const position = Math.floor(await r.getPosition());
+  assert.ok(position > 0, 'paused somewhere in the track');
+  await r.reset(); // disconnected
+  await r.reset(); // and once more, when the other app takes over
+  assert.equal(r.queue.current, null);
+
+  // The other app has nothing to go on with, and doesn't get the music.
+  connect(YT);
+  assert.equal(await r.resume(), false);
+  assert.equal(r.status, PLAYER_STATUSES.IDLE);
+
+  // Back in YouTube Music: play, tapped twice.
+  connect(MUSIC);
+  const plays = [];
+  const play = r.play.bind(r);
+  r.play = (v, pos, aid) => { plays.push([v.id, pos]); return play(v, pos, aid); };
+  const [first, second] = await Promise.all([r.resume(), r.resume()]);
+  assert.equal(first, true);
+  assert.equal(second, false, 'the second tap does not load it again');
+  assert.deepEqual(plays, [[B, position]]);
+  assert.equal(r.status, PLAYER_STATUSES.PLAYING);
+  assert.equal(r.queue.id, 'RDmusic');
+  assert.deepEqual(r.getNavInfo().hasNext && r.getNavInfo().hasPrevious, true, 'next and previous work again');
+  assert.ok(resolves.includes(B));
+
+  // The app came back with another list: the old track must not start.
+  await r.reset();
+  await r.queue.updateByMessage({ name: 'updatePlaylist', payload: { listId: 'RDother', videoIds: A } }, MUSIC);
+  assert.equal(await r.resume(), false);
+  assert.equal(plays.length, 1);
   await r.destroy();
 });
