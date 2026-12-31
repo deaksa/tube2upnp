@@ -216,7 +216,7 @@ export class Renderer extends Player {
     }
 
     const created = await this.#screenSecretCreated();
-    if (created && Date.now() - created >= this.#secretMaxAge) await this.#dropScreenIds(created);
+    if (created && Date.now() - created >= this.#secretMaxAge) await this.#dropScreenIds(this.#ageText(created));
     this.#receiver = this.#newReceiver();
     await this.#receiver.start();
     this.log.info(`Cast receiver "${this.name}" ready on ${this.#ip}:${this.port}`);
@@ -242,10 +242,13 @@ export class Renderer extends Player {
   }
 
   /** Forget the stored screen ids, so the next receiver gets new ones with a new secret. */
-  async #dropScreenIds(created) {
-    const days = Math.floor((Date.now() - created) / DAY_MS);
-    this.log.info(`The YouTube screen id is ${days} day(s) old - getting a new one`);
+  async #dropScreenIds(why) {
+    this.log.info(`Getting a new YouTube screen id: ${why}`);
     for (const key of SCREEN_CONTEXT_KEYS) await this.#store.remove(key);
+  }
+
+  #ageText(created) {
+    return `the old one is ${Math.floor((Date.now() - created) / DAY_MS)} day(s) old`;
   }
 
   /** Replace the receiver once its screen id secret is too old and the moment suits. */
@@ -260,7 +263,7 @@ export class Renderer extends Player {
     if (!overdue && (this.status === PLAYER_STATUSES.PAUSED || this.connectedSenders.length)) return;
     this.#renewing = true;
     try {
-      await this.#restartReceiver({ renew: created });
+      await this.#restartReceiver(this.#ageText(created));
     } finally {
       this.#renewing = false;
     }
@@ -311,7 +314,10 @@ export class Renderer extends Player {
     const error = logger.error.bind(logger);
     logger.error = (...m) => {
       error(...m);
-      if (typeof m[0] === 'string' && m[0].includes('RPC connection terminated due to error')) this.#receiverBroke();
+      if (typeof m[0] === 'string' && m[0].includes('RPC connection terminated due to error')) {
+        this.#logBadResponse(m.find((x) => x instanceof Error));
+        this.#receiverBroke();
+      }
     };
     const info = logger.info.bind(logger);
     logger.info = (...m) => {
@@ -345,7 +351,7 @@ export class Renderer extends Player {
       this.log.warn(`No sender connected within ${Math.round((this.cfg.senderConnectTimeoutMs ?? SENDER_CONNECT_TIMEOUT_MS) / 1000)} s`
         + ' of an app connecting - replacing the cast receiver');
       this.#clearReceiverStale();
-      this.#restartReceiver().catch(() => {});
+      this.#restartReceiver('an app could not connect').catch(() => {});
     }, this.cfg.senderConnectTimeoutMs ?? SENDER_CONNECT_TIMEOUT_MS);
     this.#connectWatch.unref?.();
   }
@@ -354,6 +360,23 @@ export class Renderer extends Player {
     clearTimeout(this.#connectWatch);
     this.#connectWatch = null;
     this.#connectFailures = 0;
+  }
+
+  /**
+   * What YouTube answered when the connection broke: the library only says "bad response".
+   * Never the URL (it carries the lounge token and the screen id secret); long token-like
+   * strings in the answer are cut out too.
+   */
+  #logBadResponse(err) {
+    const res = err?.info?.response;
+    if (!res || typeof res.status !== 'number') return;
+    const head = `YouTube answered the reconnect with HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+    Promise.resolve(res.bodyUsed ? '' : res.text?.())
+      .catch(() => '')
+      .then((body) => {
+        const text = String(body ?? '').replace(/[A-Za-z0-9_\-+/=]{24,}/g, '…').replace(/\s+/g, ' ').trim().slice(0, 300);
+        this.log.warn(text ? `${head}: ${text}` : head);
+      });
   }
 
   #receiverBroke() {
@@ -382,7 +405,7 @@ export class Renderer extends Player {
       if (Date.now() - stale.pausedSince < RECEIVER_PAUSED_MAX_MS) return;
     }
     this.#clearReceiverStale();
-    this.#restartReceiver().catch(() => {});
+    this.#restartReceiver('its YouTube connection broke').catch(() => {});
   }
 
   #clearReceiverStale() {
@@ -390,13 +413,19 @@ export class Renderer extends Player {
     this.#receiverStale = null;
   }
 
-  async #restartReceiver({ renew = null } = {}) {
+  /**
+   * A new receiver, with a new screen id. Also after the connection broke: a session that
+   * reconnected by itself, and a receiver replaced with the same screen id, left YouTube Music
+   * ignoring our state for good (December 2026, 3 days after a new id); a new id fixed it.
+   * @param {string} why - for the log
+   */
+  async #restartReceiver(why) {
     // A new receiver, not stop() and start() of the old one: after YouTube dropped its session
     // ("Unknown SID") a restarted receiver still answered DIAL but no app could connect;
     // only starting afresh helped. The old one is silenced first so its own end (a
     // 'terminate' while stopping) can't reach the device manager.
     const old = this.#receiver;
-    if (!renew) this.log.warn('Replacing the cast receiver after its YouTube connection broke');
+    this.log.warn(`Replacing the cast receiver: ${why}`);
     old.removeAllListeners();
     try {
       if (old.status === 'running') await old.stop();
@@ -405,7 +434,7 @@ export class Renderer extends Player {
     }
     if (this.#destroyed || this.#receiver !== old) return;
     try {
-      if (renew) await this.#dropScreenIds(renew);
+      await this.#dropScreenIds(why);
       this.#receiver = this.#newReceiver();
       await this.#receiver.start();
       this.log.info(`Cast receiver "${this.name}" ready again`);
