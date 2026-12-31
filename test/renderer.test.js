@@ -1085,6 +1085,65 @@ test('an app that finds us but never connects gets a new cast receiver, then a r
   await r.destroy();
 });
 
+test('a lone track after a queue: the old "next" is cleared, and never played into', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const { r } = setup(fake, { prefetch: true, gapless: true });
+  await r.init();
+  r.setLogger(new Logger('none'));
+  // A YouTube Music queue: A, with B queued on the renderer.
+  r.getUpcomingVideo = () => ({ id: B });
+  await r.doPlay({ id: A }, 0);
+  await until(() => fake.state.nextUri !== '');
+  const staleNext = fake.state.nextUri;
+  assert.match(staleNext, /\/stream\//);
+
+  // The session switches (yt-cast-receiver resets the player), and a lone video is cast.
+  await r.doStop();
+  r.getUpcomingVideo = () => null;
+  const C = 'CCCCCCCCCCC';
+  await r.doPlay({ id: C }, 0);
+  assert.equal(fake.state.nextUri, staleNext, 'loading a track left it there, as a Yamaha does');
+  await until(() => fake.state.nextUri === '');
+  assert.equal(fake.state.nextUri, '', 'cleared');
+
+  // A renderer that ignores the clearing plays on into it after the end of C: stopped, and
+  // the queue advances as at the end of a track.
+  fake.state.nextUri = staleNext;
+  let nexts = 0;
+  r.next = async () => { nexts++; return false; };
+  fake.state.relTime = '0:01:00';
+  await wait(150);
+  fake.state.relTime = '0:03:28';
+  await wait(150);
+  fake.advance();
+  fake.state.relTime = '0:00:02';
+  await until(() => nexts > 0);
+  assert.equal(nexts, 1, 'went on as if C had ended');
+  assert.equal(fake.state.transport, 'STOPPED', 'the stray track was stopped');
+  assert.equal(r.nowPlaying?.videoId ?? C, C);
+  await r.destroy();
+});
+
+test('a renderer still naming the previous stream right after a load is not taken for playing on', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const { r } = setup(fake);
+  await r.init();
+  r.setLogger(new Logger('none'));
+  let nexts = 0;
+  r.next = async () => { nexts++; return false; };
+  fake.state.relTime = '0:03:28';
+  await r.doPlay({ id: A }, 0);
+  const first = fake.state.currentUri;
+  await r.doPlay({ id: B }, 0);
+  fake.state.reportedUri = first; // B loaded, the renderer still reports A near its end
+  await wait(300);
+  assert.equal(nexts, 0);
+  assert.equal(fake.state.transport, 'PLAYING');
+  await r.destroy();
+});
+
 test('a screen id secret too old is renewed: at start, and later once no app uses the receiver', async (t) => {
   const fake = await startFakeRenderer();
   t.after(() => fake.server.close());
