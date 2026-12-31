@@ -7,8 +7,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Renderer } from '../src/renderer.js';
 import { PLAYER_STATUSES } from 'yt-cast-receiver';
-import { Logger } from '../src/logger.js';
+import { QueuePlaylistRequestHandler } from '../src/playlistHandler.js';
+import { Logger, onLog } from '../src/logger.js';
 import { startFakeRenderer } from './fakeRenderer.js';
+import { makeSecret } from './makeSecret.js';
+import { RendererDataStore } from '../src/dataStore.js';
 
 class FakeReceiver extends EventEmitter {
   status = 'stopped';
@@ -17,7 +20,8 @@ class FakeReceiver extends EventEmitter {
   async start() { this.status = 'running'; this.starts++; }
   async stop() { this.status = 'stopped'; this.stops++; }
   enableAutoplayOnConnect() {}
-  getConnectedSenders() { return []; }
+  senders = [];
+  getConnectedSenders() { return this.senders; }
 }
 
 function setup(fake, overrides = {}, dataDir = mkdtempSync(path.join(tmpdir(), 'tube2upnp-')), extraDeps = {}) {
@@ -212,6 +216,7 @@ test('casting mid-video with a non-seekable format starts the stream at that pos
 
 const A = 'AAAAAAAAAAA';
 const B = 'BBBBBBBBBBB';
+const C = 'CCCCCCCCCCC';
 const wait = (ms) => new Promise((res) => setTimeout(res, ms));
 /** Wait for a condition instead of a fixed time, so a loaded machine can't make a test flaky. */
 async function until(cond, ms = 5000) {
@@ -1079,5 +1084,199 @@ test('an app that finds us but never connects gets a new cast receiver, then a r
   await wait(150);
   assert.equal(receivers.length, 2);
   assert.deepEqual(terminated, ['Apps could not connect, even after a new cast receiver']);
+  await r.destroy();
+});
+
+test('a lone track after a queue: the old "next" is cleared, and never played into', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const { r } = setup(fake, { prefetch: true, gapless: true });
+  await r.init();
+  r.setLogger(new Logger('none'));
+  // A YouTube Music queue: A, with B queued on the renderer.
+  r.getUpcomingVideo = () => ({ id: B });
+  await r.doPlay({ id: A }, 0);
+  await until(() => fake.state.nextUri !== '');
+  const staleNext = fake.state.nextUri;
+  assert.match(staleNext, /\/stream\//);
+
+  // The session switches (yt-cast-receiver resets the player), and a lone video is cast.
+  await r.doStop();
+  r.getUpcomingVideo = () => null;
+  const C = 'CCCCCCCCCCC';
+  await r.doPlay({ id: C }, 0);
+  assert.equal(fake.state.nextUri, staleNext, 'loading a track left it there, as a Yamaha does');
+  await until(() => fake.state.nextUri === '');
+  assert.equal(fake.state.nextUri, '', 'cleared');
+
+  // A renderer that ignores the clearing plays on into it after the end of C: stopped, and
+  // the queue advances as at the end of a track.
+  fake.state.nextUri = staleNext;
+  let nexts = 0;
+  r.next = async () => { nexts++; return false; };
+  fake.state.relTime = '0:01:00';
+  await wait(150);
+  fake.state.relTime = '0:03:28';
+  await wait(150);
+  fake.advance();
+  fake.state.relTime = '0:00:02';
+  await until(() => nexts > 0);
+  assert.equal(nexts, 1, 'went on as if C had ended');
+  assert.equal(fake.state.transport, 'STOPPED', 'the stray track was stopped');
+  assert.equal(r.nowPlaying?.videoId ?? C, C);
+  await r.destroy();
+});
+
+test('a renderer still naming the previous stream right after a load is not taken for playing on', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const { r } = setup(fake);
+  await r.init();
+  r.setLogger(new Logger('none'));
+  let nexts = 0;
+  r.next = async () => { nexts++; return false; };
+  fake.state.relTime = '0:03:28';
+  await r.doPlay({ id: A }, 0);
+  const first = fake.state.currentUri;
+  await r.doPlay({ id: B }, 0);
+  fake.state.reportedUri = first; // B loaded, the renderer still reports A near its end
+  await wait(300);
+  assert.equal(nexts, 0);
+  assert.equal(fake.state.transport, 'PLAYING');
+  await r.destroy();
+});
+
+test('a screen id secret too old is renewed: at start, and later once no app uses the receiver', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'tube2upnp-'));
+  const store = new RendererDataStore(dataDir, 'fake-renderer');
+  const day = 24 * 3600 * 1000;
+  const stored = (daysOld) => ({ screenId: `screen-${daysOld}`, screenIdSecret: makeSecret(Math.floor((Date.now() - daysOld * day) / 1000)) });
+  const keys = ['mdxContext.cl', 'mdxContext.m'];
+
+  // At start: an old one is forgotten before the receiver reads it, a young one is kept.
+  await store.set(keys[0], stored(3));
+  await store.set(keys[1], stored(9));
+  let { r } = setup(fake, { screenSecretCheckMs: 20 }, dataDir);
+  await r.init();
+  assert.equal(await store.get(keys[0]), null, 'both sessions get a new one');
+  assert.equal(await store.get(keys[1]), null);
+  await r.destroy();
+
+  await store.set(keys[0], stored(3));
+  ({ r } = setup(fake, { screenSecretCheckMs: 20 }, dataDir));
+  await r.init();
+  await wait(80);
+  assert.equal((await store.get(keys[0])).screenId, 'screen-3', 'young enough');
+  await r.destroy();
+
+  // Later: the receiver is replaced, not while something plays or an app is connected...
+  const setupLater = setup(fake, { screenSecretCheckMs: 20, screenIdMaxAgeDays: 8 }, dataDir);
+  r = setupLater.r;
+  await r.init();
+  r.setLogger(new Logger('none'));
+  const { receivers } = setupLater;
+  await store.set(keys[1], stored(8.5)); // as if the receiver had been running for days
+  await r.play({ id: A, client: { key: 'YT' } }, 0);
+  await wait(100);
+  assert.equal(receivers.length, 1, 'not while playing');
+  await r.stop();
+  receivers[0].senders = [{ name: 'Phone' }];
+  await wait(100);
+  assert.equal(receivers.length, 1, 'not while an app is connected');
+  receivers[0].senders = [];
+  await until(() => receivers.length === 2);
+  assert.equal(receivers[0].stops, 1);
+  assert.equal(receivers[1].status, 'running');
+  assert.equal(await store.get(keys[1]), null, 'the new receiver gets a new screen id');
+  await wait(100);
+  assert.equal(receivers.length, 2, 'once');
+
+  // ...unless it is overdue: then only something playing holds it off.
+  await store.set(keys[1], stored(10));
+  receivers[1].senders = [{ name: 'Phone' }];
+  await until(() => receivers.length === 3);
+  await r.destroy();
+});
+
+test('after its YouTube connection broke, the new cast receiver gets a new screen id, and the answer is logged', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'tube2upnp-'));
+  const store = new RendererDataStore(dataDir, 'fake-renderer');
+  const ctx = { screenId: 'young', screenIdSecret: makeSecret(Math.floor(Date.now() / 1000) - 3600) };
+  await store.set('mdxContext.m', ctx);
+  await store.set('mdxContext.cl', ctx);
+  const lines = [];
+  t.after(onLog((l) => lines.push(l.text ?? String(l))));
+  const { r, opts, receivers } = setup(fake, { receiverCheckMs: 20, receiverSettleMs: 20 }, dataDir, { logger: new Logger('warn') });
+  await r.init();
+  assert.equal((await store.get('mdxContext.m')).screenId, 'young', 'kept at start: it is young');
+
+  const token = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789';
+  const err = Object.assign(new Error('RPC connection request returned bad response'), {
+    info: { url: `https://www.youtube.com/api/lounge/bc/bind?screenIdSecret=${token}`, response: { status: 400, statusText: 'Bad Request', bodyUsed: false, text: async () => `<html>Unknown SID ${token}</html>` } },
+  });
+  opts().logger.error('[yt-cast-receiver] (YouTube Music) RPC connection terminated due to error:', err);
+  await until(() => receivers.length === 2);
+  assert.equal(await store.get('mdxContext.m'), null, 'a new screen id for the new receiver');
+  assert.equal(await store.get('mdxContext.cl'), null);
+  const answer = lines.find((l) => l.includes('YouTube answered the reconnect with HTTP 400 Bad Request'));
+  assert.ok(answer, 'the HTTP status is logged');
+  assert.match(answer, /Unknown SID/);
+  assert.ok(!lines.some((l) => l.includes(token)), 'no token in the log: neither the URL nor the answer');
+  await r.destroy();
+});
+
+test('play after reconnecting goes on with the queue the app had, not with nothing', async (t) => {
+  const fake = await startFakeRenderer();
+  t.after(() => fake.server.close());
+  const youtube = { getPreviousNextVideos: async () => ({ previous: null, next: null }), setLogger() {}, reset() {} };
+  const { r, resolves, receiver } = setup(fake, {}, undefined, { createPlaylistHandler: () => new QueuePlaylistRequestHandler(youtube) });
+  await r.init();
+  r.setLogger(new Logger('none'));
+  r.queue.setLogger(new Logger('none'));
+  r.queue.setRequestHandler(new QueuePlaylistRequestHandler(youtube));
+  const MUSIC = { key: 'YTMUSIC', theme: 'm', name: 'YouTube Music' };
+  const YT = { key: 'YT', theme: 'cl', name: 'YouTube' };
+  const connect = (client) => receiver().emit('senderConnect', { name: 'Phone', client });
+  const setPlaylist = (listId, ids, i, client) => r.queue.updateByMessage(
+    { name: 'setPlaylist', payload: { listId, videoIds: ids.join(','), videoId: ids[i], currentIndex: String(i) } }, client);
+
+  connect(MUSIC);
+  await setPlaylist('RDmusic', [A, B, C], 1, MUSIC);
+  await r.play(r.queue.current, 40);
+  await r.pause();
+  const position = Math.floor(await r.getPosition());
+  assert.ok(position > 0, 'paused somewhere in the track');
+  await r.reset(); // disconnected
+  await r.reset(); // and once more, when the other app takes over
+  assert.equal(r.queue.current, null);
+
+  // The other app has nothing to go on with, and doesn't get the music.
+  connect(YT);
+  assert.equal(await r.resume(), false);
+  assert.equal(r.status, PLAYER_STATUSES.IDLE);
+
+  // Back in YouTube Music: play, tapped twice.
+  connect(MUSIC);
+  const plays = [];
+  const play = r.play.bind(r);
+  r.play = (v, pos, aid) => { plays.push([v.id, pos]); return play(v, pos, aid); };
+  const [first, second] = await Promise.all([r.resume(), r.resume()]);
+  assert.equal(first, true);
+  assert.equal(second, false, 'the second tap does not load it again');
+  assert.deepEqual(plays, [[B, position]]);
+  assert.equal(r.status, PLAYER_STATUSES.PLAYING);
+  assert.equal(r.queue.id, 'RDmusic');
+  assert.deepEqual(r.getNavInfo().hasNext && r.getNavInfo().hasPrevious, true, 'next and previous work again');
+  assert.ok(resolves.includes(B));
+
+  // The app came back with another list: the old track must not start.
+  await r.reset();
+  await r.queue.updateByMessage({ name: 'updatePlaylist', payload: { listId: 'RDother', videoIds: A } }, MUSIC);
+  assert.equal(await r.resume(), false);
+  assert.equal(plays.length, 1);
   await r.destroy();
 });

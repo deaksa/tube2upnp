@@ -186,6 +186,7 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 | `DISCOVERY_INTERVAL` | `300` | Seconds between SSDP searches for new speakers |
 | `DEVICE_CHECK_INTERVAL` | `30` | Seconds between direct checks of remembered speakers (minimum 5) |
 | `DEVICE_OFFLINE_AFTER` | `3` | Missed checks in a row before a speaker is shown offline and its receiver stops (twice as many during playback) |
+| `SCREEN_ID_MAX_AGE_DAYS` | `7` | Days after which a speaker's YouTube screen id is renewed (minimum 1). YouTube stops trusting old ones; 14 days was too old in December 2026 |
 
 ## Troubleshooting
 
@@ -219,6 +220,10 @@ With Docker Compose, put these in `.env`; `docker-compose.yml` passes them all t
 **Music stops, the YouTube app takes over playback, and the status page doesn't answer for a while.**
 - That's the server standing still: a paused or saved VM, a host going to sleep, or a machine out of memory. The log then says `This process stood still for ...` or `The clock jumped forward ...`. Check the host's power settings and the VM's (no automatic checkpoints or "save" on host events, fixed memory).
 - YouTube drops the cast session meanwhile. Tube2U[PnP] then replaces that speaker's cast receiver once nothing plays, so the next cast starts cleanly. If an app still finds the speaker but only spins when connecting, the receiver is replaced 20 s later. Tap the speaker again then, and it connects. Until then the YouTube app may not follow playback (0:00, play button); casting again after the restart fixes it.
+
+**YouTube Music plays the first track, then shows 0:00 and a play button, and nothing works from the app.**
+- YouTube stops trusting a receiver's screen id: after its connection to YouTube broke (it happened 3 days after a new id), and after a while anyway (one 14 days old in December 2026). Tube2U[PnP] therefore gets a new one whenever it replaces a cast receiver after a broken connection (the log says `Getting a new YouTube screen id: its YouTube connection broke`, and `YouTube answered the reconnect with HTTP …` shows why it broke). It also gets a new one when the stored one is a week old (`SCREEN_ID_MAX_AGE_DAYS`): at start, or once nothing plays and no app is connected (after another day, also while an app is connected). The log then says `Getting a new YouTube screen id: the old one is ... day(s) old`.
+- With a new screen id, the phone may show the speaker twice in the cast menu for a while. Use either; the old entry goes away by itself. A phone linked with **TV code** has to be linked again.
 
 **Seeking.** With `direct`, `mp4` and `flac` the renderer seeks natively. With `adts` and `mp3`, Tube2U[PnP] restarts the stream from the new position, so a seek takes a second or two longer.
 

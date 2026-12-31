@@ -52,6 +52,15 @@ export class RendererDataStore extends DataStore {
     }
   }
 
+  async remove(key) {
+    await this.#ready;
+    try {
+      await this.#store.removeItem(key);
+    } catch (err) {
+      this.logger?.error(`DataStore remove '${key}' failed:`, err);
+    }
+  }
+
   async clear() {
     await this.#ready;
     return this.#store.clear();

@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import YouTubeCastReceiver, { Player, PLAYER_STATUSES, AUTOPLAY_MODES } from 'yt-cast-receiver';
 import { RendererDataStore } from './dataStore.js';
+import { SCREEN_CONTEXT_KEYS, secretCreatedAt } from './screenSecret.js';
 import { fetchDescription, fetchScpd, fetchIcon, pickIcon, didlTitle, buildDidl, sinkAccepts } from './upnp.js';
 import { localAddressFor } from './net.js';
 import { callAction, parseSink, UpnpError } from './soap.js';
@@ -30,6 +31,13 @@ const RECEIVER_SETTLE_MS = 10 * 1000;
 const RECEIVER_PAUSED_MAX_MS = 10 * 60 * 1000;
 // An app that found us over DIAL normally connects within a few seconds.
 const SENDER_CONNECT_TIMEOUT_MS = 20 * 1000;
+// The screen ids' secrets are renewed SCREEN_ID_MAX_AGE_DAYS old (YouTube Music stopped taking
+// one 14 days old, see screenSecret.js), checked this often. Until OVERDUE, it waits for a
+// moment when no app is connected and nothing is paused; after that only for nothing playing.
+const DAY_MS = 24 * 3600 * 1000;
+const SCREEN_ID_MAX_AGE_DAYS = 7;
+const SCREEN_SECRET_OVERDUE_MS = DAY_MS;
+const SCREEN_SECRET_CHECK_MS = 3600 * 1000;
 
 export class Renderer extends Player {
   #call;
@@ -60,6 +68,9 @@ export class Renderer extends Player {
   #vendor = null;          // last YXC status: { power, input, inputText, volume, playing }
   #current = null;         // { video, format, startAt, loadedAt, fetched }
   #queued = null;          // prepared next track: { video, item, sentToRenderer }
+  #lastQueues = new Map();  // app (client key) -> the queue it had when the receiver was reset
+  #activeClient = null;     // client key of the app that connected last
+  #restoring = false;
   #advanced = null;        // queued track the renderer already switched to by itself
   #prefetching = false;
   #trackFailed = false;    // the last #load failed on the track itself (yt-dlp, download), not the device
@@ -67,11 +78,14 @@ export class Renderer extends Player {
   #prefetchFailures = new Map(); // videoId -> { count, until }
   #polling = false;
   #gaplessSupported = null; // null = unknown, learned from SetNextAVTransportURI
+  #nextOnRenderer = false; // a NextURI we sent may still be in the renderer's "next" slot
   #destroyed = false;
   #told = null;            // what the app was last told: { position, at, playing }
   #receiverStale = null;   // { at, timer, pausedSince } after its YouTube connection broke
   #connectWatch = null;    // timer: an app is connecting (DIAL); a sender should follow
   #connectFailures = 0;    // connections that never came, in a row
+  #secretTimer = null;     // checks the age of the screen ids' secrets
+  #renewing = false;       // replacing the receiver for a new screen id
 
   /**
    * @param {object} p
@@ -204,10 +218,58 @@ export class Renderer extends Player {
       this.log.info(`Stream format set to "${override}" for this renderer`);
     }
 
+    const created = await this.#screenSecretCreated();
+    if (created && Date.now() - created >= this.#secretMaxAge) await this.#dropScreenIds(this.#ageText(created));
     this.#receiver = this.#newReceiver();
     await this.#receiver.start();
     this.log.info(`Cast receiver "${this.name}" ready on ${this.#ip}:${this.port}`);
+    this.#secretTimer = setInterval(() => {
+      this.#checkScreenSecret().catch((err) => this.log.debug('Checking the screen id failed:', err.message));
+    }, this.cfg.screenSecretCheckMs ?? SCREEN_SECRET_CHECK_MS);
+    this.#secretTimer.unref?.();
     return true;
+  }
+
+  get #secretMaxAge() {
+    return (this.cfg.screenIdMaxAgeDays ?? SCREEN_ID_MAX_AGE_DAYS) * DAY_MS;
+  }
+
+  /** When the oldest stored screen id secret was made (ms), or null if there's none. */
+  async #screenSecretCreated() {
+    let oldest = null;
+    for (const key of SCREEN_CONTEXT_KEYS) {
+      const at = secretCreatedAt((await this.#store.get(key))?.screenIdSecret);
+      if (at && (oldest === null || at < oldest)) oldest = at;
+    }
+    return oldest;
+  }
+
+  /** Forget the stored screen ids, so the next receiver gets new ones with a new secret. */
+  async #dropScreenIds(why) {
+    this.log.info(`Getting a new YouTube screen id: ${why}`);
+    for (const key of SCREEN_CONTEXT_KEYS) await this.#store.remove(key);
+  }
+
+  #ageText(created) {
+    return `the old one is ${Math.floor((Date.now() - created) / DAY_MS)} day(s) old`;
+  }
+
+  /** Replace the receiver once its screen id secret is too old and the moment suits. */
+  async #checkScreenSecret() {
+    if (this.#destroyed || !this.#receiver || this.#receiverStale || this.#renewing) return;
+    const created = await this.#screenSecretCreated();
+    if (!created) return;
+    const age = Date.now() - created;
+    if (age < this.#secretMaxAge) return;
+    if (this.status === PLAYER_STATUSES.PLAYING || this.status === PLAYER_STATUSES.LOADING) return;
+    const overdue = age >= this.#secretMaxAge + (this.cfg.screenSecretOverdueMs ?? SCREEN_SECRET_OVERDUE_MS);
+    if (!overdue && (this.status === PLAYER_STATUSES.PAUSED || this.connectedSenders.length)) return;
+    this.#renewing = true;
+    try {
+      await this.#restartReceiver(this.#ageText(created));
+    } finally {
+      this.#renewing = false;
+    }
   }
 
   /** A new yt-cast-receiver for this speaker (at start, and to replace one that broke). */
@@ -232,6 +294,7 @@ export class Renderer extends Player {
     receiver.enableAutoplayOnConnect(this.cfg.autoplayOnConnect);
     receiver.on('senderConnect', (s) => {
       this.#senderConnected();
+      this.#activeClient = s.client?.key ?? null;
       this.log.info(`Sender connected: ${s.user?.name ?? s.name}`);
     });
     receiver.on('senderDisconnect', (s) => this.log.info(`Sender disconnected: ${s.user?.name ?? s.name}`));
@@ -255,7 +318,10 @@ export class Renderer extends Player {
     const error = logger.error.bind(logger);
     logger.error = (...m) => {
       error(...m);
-      if (typeof m[0] === 'string' && m[0].includes('RPC connection terminated due to error')) this.#receiverBroke();
+      if (typeof m[0] === 'string' && m[0].includes('RPC connection terminated due to error')) {
+        this.#logBadResponse(m.find((x) => x instanceof Error));
+        this.#receiverBroke();
+      }
     };
     const info = logger.info.bind(logger);
     logger.info = (...m) => {
@@ -289,7 +355,7 @@ export class Renderer extends Player {
       this.log.warn(`No sender connected within ${Math.round((this.cfg.senderConnectTimeoutMs ?? SENDER_CONNECT_TIMEOUT_MS) / 1000)} s`
         + ' of an app connecting - replacing the cast receiver');
       this.#clearReceiverStale();
-      this.#restartReceiver().catch(() => {});
+      this.#restartReceiver('an app could not connect').catch(() => {});
     }, this.cfg.senderConnectTimeoutMs ?? SENDER_CONNECT_TIMEOUT_MS);
     this.#connectWatch.unref?.();
   }
@@ -298,6 +364,23 @@ export class Renderer extends Player {
     clearTimeout(this.#connectWatch);
     this.#connectWatch = null;
     this.#connectFailures = 0;
+  }
+
+  /**
+   * What YouTube answered when the connection broke: the library only says "bad response".
+   * Never the URL (it carries the lounge token and the screen id secret); long token-like
+   * strings in the answer are cut out too.
+   */
+  #logBadResponse(err) {
+    const res = err?.info?.response;
+    if (!res || typeof res.status !== 'number') return;
+    const head = `YouTube answered the reconnect with HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+    Promise.resolve(res.bodyUsed ? '' : res.text?.())
+      .catch(() => '')
+      .then((body) => {
+        const text = String(body ?? '').replace(/[A-Za-z0-9_\-+/=]{24,}/g, '…').replace(/\s+/g, ' ').trim().slice(0, 300);
+        this.log.warn(text ? `${head}: ${text}` : head);
+      });
   }
 
   #receiverBroke() {
@@ -326,7 +409,7 @@ export class Renderer extends Player {
       if (Date.now() - stale.pausedSince < RECEIVER_PAUSED_MAX_MS) return;
     }
     this.#clearReceiverStale();
-    this.#restartReceiver().catch(() => {});
+    this.#restartReceiver('its YouTube connection broke').catch(() => {});
   }
 
   #clearReceiverStale() {
@@ -334,13 +417,19 @@ export class Renderer extends Player {
     this.#receiverStale = null;
   }
 
-  async #restartReceiver() {
+  /**
+   * A new receiver, with a new screen id. Also after the connection broke: a session that
+   * reconnected by itself, and a receiver replaced with the same screen id, left YouTube Music
+   * ignoring our state for good (December 2026, 3 days after a new id); a new id fixed it.
+   * @param {string} why - for the log
+   */
+  async #restartReceiver(why) {
     // A new receiver, not stop() and start() of the old one: after YouTube dropped its session
     // ("Unknown SID") a restarted receiver still answered DIAL but no app could connect;
     // only starting afresh helped. The old one is silenced first so its own end (a
     // 'terminate' while stopping) can't reach the device manager.
     const old = this.#receiver;
-    this.log.warn('Replacing the cast receiver after its YouTube connection broke');
+    this.log.warn(`Replacing the cast receiver: ${why}`);
     old.removeAllListeners();
     try {
       if (old.status === 'running') await old.stop();
@@ -349,6 +438,7 @@ export class Renderer extends Player {
     }
     if (this.#destroyed || this.#receiver !== old) return;
     try {
+      await this.#dropScreenIds(why);
       this.#receiver = this.#newReceiver();
       await this.#receiver.start();
       this.log.info(`Cast receiver "${this.name}" ready again`);
@@ -365,6 +455,7 @@ export class Renderer extends Player {
     this.#destroyed = true;
     this.#clearReceiverStale();
     clearTimeout(this.#connectWatch);
+    clearInterval(this.#secretTimer);
     this.#loadSeq++;
     this.#current = null;
     this.#queued = null;
@@ -689,7 +780,11 @@ export class Renderer extends Player {
     const currentId = this.#current.video.id;
 
     if (!up || up.id === currentId) {
-      if (this.#queued?.sentToRenderer) {
+      // Not only the track queued for this one: loading a new track doesn't empty the "next"
+      // slot on every renderer (a Yamaha kept it), so a lone video cast after a YouTube Music
+      // queue would play on into that queue's next track.
+      if (this.#queued?.sentToRenderer || this.#nextOnRenderer) {
+        this.#nextOnRenderer = false;
         await this.#safeCall('AVTransport', 'SetNextAVTransportURI', { InstanceID: 0, NextURI: '', NextURIMetaData: '' });
       }
       this.#queued = null;
@@ -729,6 +824,7 @@ export class Renderer extends Player {
         InstanceID: 0, NextURI: q.item.url, NextURIMetaData: q.item.metadata,
       });
       q.sentToRenderer = true;
+      this.#nextOnRenderer = true;
       if (this.#gaplessSupported === null) this.log.info('Renderer supports gapless playback (SetNextAVTransportURI)');
       this.#gaplessSupported = true;
     } catch (err) {
@@ -782,6 +878,64 @@ export class Renderer extends Player {
 
   async doPause() {
     return this.#ok('AVTransport', 'Pause', { InstanceID: 0 });
+  }
+
+  /**
+   * yt-cast-receiver resets the player, queue included, when the last app disconnects or another
+   * one (YouTube / YouTube Music) takes over. The app keeps showing its track though, and when it
+   * comes back its play button only sends "play", so remember what there was to play.
+   */
+  async reset(AID) {
+    const { id, videoIds, current } = this.queue.getState();
+    if (current?.client?.key) {
+      const active = this.status === PLAYER_STATUSES.PLAYING || this.status === PLAYER_STATUSES.PAUSED;
+      const position = active ? await this.getPosition().catch(() => 0) : 0;
+      this.#lastQueues.set(current.client.key, { id, videoIds: [...videoIds], current, position });
+    }
+    return super.reset(AID);
+  }
+
+  async resume(AID) {
+    const idle = this.status === PLAYER_STATUSES.IDLE || this.status === PLAYER_STATUSES.STOPPED;
+    if (this.#restoring) return false; // play tapped again while the track loads
+    if (!idle || this.queue.current) return super.resume(AID);
+    const last = this.#lastQueues.get(this.#activeClient);
+    // The app has sent another list in the meantime: the old track isn't what it shows.
+    const replaced = this.queue.id && !this.queue.videoIds.includes(last?.current.id);
+    if (!last || replaced) {
+      this.log.info('The app asked to play, but there is no track to go on with');
+      return super.resume(AID);
+    }
+    this.#restoring = true;
+    try {
+      this.log.info(`Going on with what the app played before it disconnected, at ${Math.floor(last.position)}s`);
+      if (last.id) await this.#restoreQueue(last);
+      // The app picked something else while the list was being restored.
+      if (this.queue.current && this.queue.current.id !== last.current.id) return false;
+      if (this.status !== PLAYER_STATUSES.IDLE && this.status !== PLAYER_STATUSES.STOPPED) return false;
+      return await this.play(this.queue.current ?? last.current, Math.floor(last.position), AID);
+    } finally {
+      this.#restoring = false;
+    }
+  }
+
+  /** The queue takes a list only as the app's setPlaylist message. */
+  async #restoreQueue({ id, videoIds, current }) {
+    const ids = this.queue.id ? this.queue.videoIds : videoIds; // the app's own, newer list wins
+    const at = current.context?.index;
+    const index = ids[at] === current.id ? at : ids.indexOf(current.id);
+    if (index < 0) return;
+    await this.queue.updateByMessage({
+      name: 'setPlaylist',
+      payload: {
+        listId: this.queue.id ?? id,
+        videoIds: ids.join(','),
+        videoId: current.id,
+        currentIndex: String(index),
+        ctt: current.context?.ctt,
+        params: current.context?.params,
+      },
+    }, current.client);
   }
 
   async doResume() {
@@ -1066,6 +1220,22 @@ export class Renderer extends Player {
     return dur - (c.lastRel ?? 0) <= slack;
   }
 
+  /**
+   * Has the renderer moved from near the end of our track to another stream of ours that we
+   * didn't queue? Right after a load it can still name the previous stream, but then our
+   * track hasn't played yet (maxRel), so that isn't taken for this.
+   */
+  #playedPastEnd() {
+    const c = this.#current;
+    const uri = this.#position?.uri;
+    const dur = this.nowPlaying?.duration;
+    if (!c || !dur || !this.#isStale(uri) || !uri.includes('/stream/')) return false;
+    if (this.#queued?.sentToRenderer && uri.includes(this.#queued.item.streamPath)) return false;
+    if (!((c.maxRel ?? 0) > c.startAt + 5)) return false;
+    const slack = Math.max(10, (3 * this.cfg.pollIntervalMs) / 1000);
+    return dur - (c.lastRel ?? 0) <= slack;
+  }
+
   /** Does the renderer name our current stream? (Not just "not stale": an empty URI says nothing.) */
   #playsOurs(uri) {
     const ours = this.#current?.streamPath;
@@ -1287,12 +1457,25 @@ export class Renderer extends Player {
         this.#stopPolling();
         this.#advanced = this.#queued;
         this.#queued = null;
+        this.#nextOnRenderer = false;
         this.log.info('Renderer continued into the next track');
         if (!(await this.next())) {
           this.#advanced = null;
           // Queue ended (the stop above skipped the device): stop the track it played on into.
           if (this.status === PLAYER_STATUSES.STOPPED) await this.#ok('AVTransport', 'Stop', { InstanceID: 0 });
         }
+        return;
+      }
+      if (this.#playedPastEnd()) {
+        // A "next" left on the renderer that we couldn't clear (see #maintainNext): it played
+        // on from our track into one nobody asked for, and the app would count on past the
+        // end of ours. Stop it, and go on as if our track had ended.
+        this.#stopPolling();
+        this.#nextOnRenderer = false;
+        this.log.warn('Renderer played on into a track that is no longer queued - stopping it and advancing the queue');
+        this.#expectStop = true;
+        await this.#safeCall('AVTransport', 'Stop', { InstanceID: 0 });
+        await this.next();
         return;
       }
       const c = this.#current;
